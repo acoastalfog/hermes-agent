@@ -18,6 +18,8 @@ const getRecommendedDefaultModel = vi.fn()
 const setEnvVar = vi.fn()
 const getHermesConfigRecord = vi.fn()
 const saveHermesConfig = vi.fn()
+const getMoaModels = vi.fn()
+const saveMoaModels = vi.fn()
 const startManualProviderOAuth = vi.fn()
 
 vi.mock('@/hermes', () => ({
@@ -28,7 +30,9 @@ vi.mock('@/hermes', () => ({
   getRecommendedDefaultModel: (slug: string) => getRecommendedDefaultModel(slug),
   setEnvVar: (key: string, value: string) => setEnvVar(key, value),
   getHermesConfigRecord: () => getHermesConfigRecord(),
-  saveHermesConfig: (config: unknown) => saveHermesConfig(config)
+  saveHermesConfig: (config: unknown) => saveHermesConfig(config),
+  getMoaModels: () => getMoaModels(),
+  saveMoaModels: (config: unknown) => saveMoaModels(config)
 }))
 
 vi.mock('@/store/onboarding', () => ({
@@ -66,6 +70,8 @@ beforeEach(() => {
   setEnvVar.mockResolvedValue({ ok: true })
   getHermesConfigRecord.mockResolvedValue({ agent: { reasoning_effort: 'medium', service_tier: 'normal' } })
   saveHermesConfig.mockResolvedValue({ ok: true })
+  getMoaModels.mockResolvedValue(null)
+  saveMoaModels.mockResolvedValue(null)
 })
 
 afterEach(() => {
@@ -92,10 +98,9 @@ describe('ModelSettings', () => {
     fireEvent.click(triggers[0])
 
     // "Nous" shows in both the trigger and the open list; the unconfigured
-    // provider + its setup hint are the unique signal of the full universe.
+    // provider row is the unique signal of the full universe.
     expect((await screen.findAllByText('Nous')).length).toBeGreaterThan(0)
     expect(await screen.findByText(/DeepSeek/)).toBeTruthy()
-    expect(await screen.findByText(/set up/)).toBeTruthy()
   })
 
   it('activates an unconfigured api_key provider inline by saving its key', async () => {
@@ -150,6 +155,40 @@ describe('ModelSettings', () => {
     await waitFor(() => expect(getHermesConfigRecord).toHaveBeenCalled())
 
     expect(screen.queryByRole('switch')).toBeNull()
+  })
+
+  it('renders managed structured defaults as read-only without unsupported controls', async () => {
+    getGlobalModelInfo.mockResolvedValueOnce({ provider: 'custom:helix-gpt-5.5', model: 'gpt-5.5' })
+    getGlobalModelOptions.mockResolvedValueOnce({
+      config_writable: false,
+      managed: true,
+      providers: [
+        {
+          name: 'Helix GPT-5.5',
+          slug: 'helix-gpt-5.5',
+          models: ['gpt-5.5'],
+          authenticated: true,
+          capabilities: {
+            'gpt-5.5': {
+              fast: false,
+              reasoning: false,
+              controls: {
+                reasoning: { mode: 'selectable', allowed: ['low', 'medium', 'high'], default: 'high' },
+                fast: { mode: 'none' }
+              }
+            }
+          }
+        }
+      ]
+    })
+    getHermesConfigRecord.mockResolvedValueOnce({ agent: { reasoning_effort: 'high' } })
+
+    const view = await renderModelSettings()
+    expect(await screen.findByText(/Managed by the administrator/)).toBeTruthy()
+    expect(view.container.querySelector('fieldset')?.hasAttribute('disabled')).toBe(true)
+    expect(screen.queryByRole('switch')).toBeNull()
+    expect(screen.queryByText('Off')).toBeNull()
+    expect(saveHermesConfig).not.toHaveBeenCalled()
   })
 
   it('renders the auxiliary task rows', async () => {

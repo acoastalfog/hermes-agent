@@ -170,6 +170,57 @@ def test_build_models_payload_returns_expected_shape():
     assert payload["providers"][1:] == rows
 
 
+def test_explicit_session_controls_replace_legacy_capability_heuristics():
+    rows = [{
+        "slug": "helix-gpt-5.5",
+        "name": "Helix GPT-5.5",
+        "models": ["gpt-5.5"],
+        "total_models": 1,
+        "is_current": True,
+        "is_user_defined": True,
+        "source": "user-config",
+    }]
+    cfg = {
+        "model": {"provider": "custom:helix-gpt-5.5", "default": "gpt-5.5"},
+        "agent": {"reasoning_effort": "high"},
+        "providers": {
+            "helix-gpt-5.5": {
+                "models": {
+                    "gpt-5.5": {
+                        "session_controls": {
+                            "reasoning": {
+                                "mode": "selectable",
+                                "allowed": ["low", "medium", "high"],
+                                "default": "high",
+                            },
+                            "fast": {"mode": "none"},
+                        }
+                    }
+                }
+            }
+        },
+    }
+    ctx = ConfigContext(
+        current_provider="custom:helix-gpt-5.5",
+        current_model="gpt-5.5",
+        current_base_url="http://127.0.0.1:4000/v1",
+        user_providers=cfg["providers"],
+        custom_providers=[],
+    )
+    with _list_auth_returning(rows), patch(
+        "hermes_cli.config.load_config", return_value=cfg
+    ), patch("hermes_cli.config.is_managed", return_value=True):
+        payload = build_models_payload(ctx, capabilities=True)
+
+    assert payload["managed"] is True
+    assert payload["config_writable"] is False
+    assert payload["providers"][1]["capabilities"]["gpt-5.5"] == {
+        "fast": False,
+        "reasoning": False,
+        "controls": cfg["providers"]["helix-gpt-5.5"]["models"]["gpt-5.5"]["session_controls"],
+    }
+
+
 def test_build_models_payload_does_not_call_provider_model_ids():
     """``build_models_payload`` is a thin shape adapter — it delegates the
     actual curation to ``list_authenticated_providers`` (which DOES call
@@ -766,4 +817,3 @@ def test_list_authenticated_providers_refresh_busts_cache():
         assert clear.call_count == 0
         model_switch.list_authenticated_providers(refresh=True)
         assert clear.call_count == 1
-

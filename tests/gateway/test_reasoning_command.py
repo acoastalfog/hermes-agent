@@ -46,6 +46,30 @@ def _make_runner():
     return runner
 
 
+def _write_managed_gpt_config(path):
+    path.write_text(
+        """model:
+  provider: custom:helix-gpt-5.5
+  default: gpt-5.5
+agent:
+  reasoning_effort: high
+providers:
+  helix-gpt-5.5:
+    api: http://127.0.0.1:4000/v1
+    models:
+      gpt-5.5:
+        session_controls:
+          reasoning:
+            mode: selectable
+            allowed: [low, medium, high]
+            default: high
+          fast:
+            mode: none
+""",
+        encoding="utf-8",
+    )
+
+
 class _CapturingAgent:
     """Fake agent that records init kwargs for assertions."""
 
@@ -147,6 +171,73 @@ class TestReasoningCommand:
         assert runner._session_reasoning_overrides[session_key] == {"enabled": True, "effort": "high"}
         assert runner._reasoning_config == {"enabled": True, "effort": "high"}
         assert "session only" in result
+
+    @pytest.mark.asyncio
+    async def test_structured_policy_rejects_unsupported_effort_without_mutation(
+        self, tmp_path, monkeypatch
+    ):
+        hermes_home = tmp_path / "hermes"
+        hermes_home.mkdir()
+        config_path = hermes_home / "config.yaml"
+        _write_managed_gpt_config(config_path)
+        before = config_path.read_bytes()
+        monkeypatch.setattr(gateway_run, "_hermes_home", hermes_home)
+
+        runner = _make_runner()
+        event = _make_event("/reasoning none")
+        session_key = runner._session_key_for_source(event.source)
+        result = await runner._handle_reasoning_command(event)
+
+        assert "unknown" in result.lower()
+        assert session_key not in runner._session_reasoning_overrides
+        assert config_path.read_bytes() == before
+
+    @pytest.mark.asyncio
+    async def test_structured_policy_reset_restores_declared_default(
+        self, tmp_path, monkeypatch
+    ):
+        hermes_home = tmp_path / "hermes"
+        hermes_home.mkdir()
+        _write_managed_gpt_config(hermes_home / "config.yaml")
+        monkeypatch.setattr(gateway_run, "_hermes_home", hermes_home)
+
+        runner = _make_runner()
+        runner._evict_cached_agent = lambda session_key: None
+        event = _make_event("/reasoning reset")
+        session_key = runner._session_key_for_source(event.source)
+        runner._session_reasoning_overrides[session_key] = {
+            "enabled": True,
+            "effort": "low",
+        }
+
+        result = await runner._handle_reasoning_command(event)
+
+        assert "reset" in result.lower()
+        assert runner._session_reasoning_overrides[session_key] == {
+            "enabled": True,
+            "effort": "high",
+        }
+
+    @pytest.mark.asyncio
+    async def test_managed_global_reasoning_write_is_rejected_without_fallback(
+        self, tmp_path, monkeypatch
+    ):
+        hermes_home = tmp_path / "hermes"
+        hermes_home.mkdir()
+        config_path = hermes_home / "config.yaml"
+        _write_managed_gpt_config(config_path)
+        before = config_path.read_bytes()
+        monkeypatch.setattr(gateway_run, "_hermes_home", hermes_home)
+        monkeypatch.setattr("hermes_cli.config.is_managed", lambda: True)
+
+        runner = _make_runner()
+        event = _make_event("/reasoning low --global")
+        session_key = runner._session_key_for_source(event.source)
+        result = await runner._handle_reasoning_command(event)
+
+        assert "read-only" in result
+        assert session_key not in runner._session_reasoning_overrides
+        assert config_path.read_bytes() == before
 
     @pytest.mark.asyncio
     async def test_reasoning_global_clears_existing_session_override(self, tmp_path, monkeypatch):

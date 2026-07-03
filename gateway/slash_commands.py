@@ -187,6 +187,7 @@ class GatewaySlashCommandsMixin:
         # picks up configured defaults instead of previous session switches.
         self._session_model_overrides.pop(session_key, None)
         self._set_session_reasoning_override(session_key, None)
+        self._clear_session_service_tier_override(session_key)
         if hasattr(self, "_pending_model_notes"):
             self._pending_model_notes.pop(session_key, None)
 
@@ -1400,6 +1401,18 @@ class GatewaySlashCommandsMixin:
             is_session,
         ) = parse_model_flags(raw_args)
         persist_global = resolve_persist_behavior(is_global_flag, is_session)
+        try:
+            from hermes_cli.config import is_managed
+
+            managed_install = bool(is_managed())
+        except Exception:
+            managed_install = False
+        if managed_install and is_global_flag:
+            return "Managed install — configuration is read-only."
+        if managed_install:
+            # Production relay model picks are session-local. Do not let the
+            # legacy persist-by-default behavior rewrite managed config.
+            persist_global = False
 
         # --refresh: bust the disk cache so the picker shows live data.
         if force_refresh:
@@ -1490,6 +1503,13 @@ class GatewaySlashCommandsMixin:
                         _chat_id: str, model_id: str, provider_slug: str
                     ) -> str:
                         """Perform the model switch and return confirmation text."""
+                        if _session_key in (
+                            getattr(_self, "_running_agents", {}) or {}
+                        ):
+                            return (
+                                "Session busy — interrupt the current turn before "
+                                "switching models."
+                            )
                         skew_error = _model_switch_skew_guard()
                         if skew_error:
                             return skew_error
@@ -1511,6 +1531,15 @@ class GatewaySlashCommandsMixin:
                         )
                         if not result.success:
                             return t("gateway.model.error_prefix", error=result.error_message)
+
+                        try:
+                            control_state = _self._reconciled_session_model_controls(
+                                _session_key,
+                                provider=result.target_provider,
+                                model=result.new_model,
+                            )
+                        except Exception as exc:
+                            return f"Model controls are unavailable: {exc}"
 
                         try:
                             from hermes_cli.context_switch_guard import (
@@ -1596,6 +1625,11 @@ class GatewaySlashCommandsMixin:
                             "base_url": result.base_url,
                             "api_mode": result.api_mode,
                         }
+                        _self._apply_reconciled_session_model_controls(
+                            _session_key,
+                            control_state,
+                            agent=cached_entry[0] if cached_entry else None,
+                        )
 
                         # Evict cached agent so the next turn creates a fresh
                         # agent from the override rather than relying on the
@@ -1719,6 +1753,8 @@ class GatewaySlashCommandsMixin:
             return "\n".join(lines)
 
         # Perform the switch
+        if session_key in (getattr(self, "_running_agents", {}) or {}):
+            return "Session busy — interrupt the current turn before switching models."
         skew_error = _model_switch_skew_guard()
         if skew_error:
             return skew_error
@@ -1760,6 +1796,15 @@ class GatewaySlashCommandsMixin:
 
         async def _finish_switch() -> str:
             """Apply the resolved switch (agent, session, config) and build the reply."""
+            try:
+                control_state = self._reconciled_session_model_controls(
+                    session_key,
+                    provider=result.target_provider,
+                    model=result.new_model,
+                )
+            except Exception as exc:
+                return f"Model controls are unavailable: {exc}"
+
             # If there's a cached agent, update it in-place
             cached_entry = None
             _cache_lock = getattr(self, "_agent_cache_lock", None)
@@ -1830,6 +1875,11 @@ class GatewaySlashCommandsMixin:
                 "base_url": result.base_url,
                 "api_mode": result.api_mode,
             }
+            self._apply_reconciled_session_model_controls(
+                session_key,
+                control_state,
+                agent=cached_entry[0] if cached_entry else None,
+            )
 
             # Evict cached agent so the next turn creates a fresh agent from the
             # override rather than relying on cache signature mismatch detection.
@@ -2603,10 +2653,21 @@ class GatewaySlashCommandsMixin:
             source=event.source,
             session_key=session_key,
         )
+        try:
+            model_controls = self._resolve_session_model_control_policy(
+                source=event.source,
+                session_key=session_key,
+            )
+        except Exception as exc:
+            return f"Reasoning controls are unavailable: {exc}"
 
         def _save_config_key(key_path: str, value):
             """Save a dot-separated key to config.yaml."""
             try:
+                from hermes_cli.config import is_managed
+
+                if is_managed():
+                    return False
                 user_config = {}
                 if config_path.exists():
                     with open(config_path, encoding="utf-8") as f:
@@ -2654,34 +2715,63 @@ class GatewaySlashCommandsMixin:
         # Display toggle (per-platform)
         platform_key = _platform_config_key(event.source.platform)
         if args in {"show", "on"}:
+            if not _save_config_key(f"display.platforms.{platform_key}.show_reasoning", True):
+                return "Managed install — configuration is read-only."
             self._show_reasoning = True
-            _save_config_key(f"display.platforms.{platform_key}.show_reasoning", True)
             return t("gateway.reasoning.display_set_on", platform=platform_key)
 
         if args in {"hide", "off"}:
+            if not _save_config_key(f"display.platforms.{platform_key}.show_reasoning", False):
+                return "Managed install — configuration is read-only."
             self._show_reasoning = False
-            _save_config_key(f"display.platforms.{platform_key}.show_reasoning", False)
             return t("gateway.reasoning.display_set_off", platform=platform_key)
 
         # Effort level change
         effort = args.strip()
+        if session_key in (getattr(self, "_running_agents", {}) or {}):
+            return "Session busy — interrupt the current turn before changing reasoning."
         if effort == "reset":
             if persist_global:
                 return t("gateway.reasoning.reset_global_unsupported")
-            self._set_session_reasoning_override(session_key, None)
-            self._reasoning_config = self._load_reasoning_config()
+            from hermes_cli.model_controls import default_reasoning_config
+
+            reset_value = default_reasoning_config(model_controls)
+            self._set_session_reasoning_override(
+                session_key,
+                reset_value if model_controls is not None else None,
+            )
+            self._reasoning_config = (
+                reset_value
+                if model_controls is not None
+                else self._load_reasoning_config()
+            )
             self._evict_cached_agent(session_key)
+            if model_controls is not None:
+                reset_label = (
+                    "none"
+                    if reset_value and reset_value.get("enabled") is False
+                    else str((reset_value or {}).get("effort") or "provider default")
+                )
+                return (
+                    "Reasoning reset to this model's declared state "
+                    f"({reset_label})."
+                )
             return t("gateway.reasoning.reset_done")
-        if effort == "none":
-            parsed = {"enabled": False}
-        elif effort in {"minimal", "low", "medium", "high", "xhigh"}:
-            parsed = {"enabled": True, "effort": effort}
-        else:
+        try:
+            from hermes_cli.model_controls import validate_reasoning_choice
+
+            parsed = validate_reasoning_choice(model_controls, effort)
+        except Exception:
             return t(
                 "gateway.reasoning.unknown_arg",
                 arg=effort or raw_args.lower(),
             )
 
+        if persist_global:
+            from hermes_cli.config import is_managed
+
+            if is_managed():
+                return "Managed install — configuration is read-only."
         self._reasoning_config = parsed
         if persist_global:
             if _save_config_key("agent.reasoning_effort", effort):
@@ -2801,57 +2891,69 @@ class GatewaySlashCommandsMixin:
         return out
 
     async def _handle_fast_command(self, event: MessageEvent) -> str:
-        """Handle /fast — mirror the CLI Priority Processing toggle in gateway chats."""
-        from gateway.run import _hermes_home, _load_gateway_config, _resolve_gateway_model
-        import yaml
+        """Handle a session-local Priority Processing toggle in gateway chats."""
+        from gateway.run import _load_gateway_config, _resolve_gateway_model
+        from hermes_cli.model_controls import validate_fast_choice
         from hermes_cli.models import model_supports_fast_mode
 
         args = event.get_command_args().strip().lower()
-        config_path = _hermes_home / "config.yaml"
-        self._service_tier = self._load_service_tier()
+
+        _fast_source = await asyncio.to_thread(
+            self._normalize_source_for_session_key, event.source
+        )
+        session_key = self._session_key_for_source(_fast_source)
+        try:
+            model_controls = self._resolve_session_model_control_policy(
+                source=event.source,
+                session_key=session_key,
+            )
+        except Exception as exc:
+            return f"Fast controls are unavailable: {exc}"
 
         user_config = _load_gateway_config()
-        model = _resolve_gateway_model(user_config)
-        if not model_supports_fast_mode(model):
+        model = str(
+            (getattr(self, "_session_model_overrides", {}) or {})
+            .get(session_key, {})
+            .get("model")
+            or _resolve_gateway_model(user_config)
+            or ""
+        )
+        fast_policy = (
+            model_controls.get("fast", {}) if model_controls is not None else None
+        )
+        if (fast_policy is not None and fast_policy.get("mode") == "none") or (
+            fast_policy is None and not model_supports_fast_mode(model)
+        ):
             return t("gateway.fast.not_supported")
 
-        def _save_config_key(key_path: str, value):
-            """Save a dot-separated key to config.yaml."""
-            try:
-                user_config = {}
-                if config_path.exists():
-                    with open(config_path, encoding="utf-8") as f:
-                        user_config = yaml.safe_load(f) or {}
-                keys = key_path.split(".")
-                current = user_config
-                for k in keys[:-1]:
-                    if k not in current or not isinstance(current[k], dict):
-                        current[k] = {}
-                    current = current[k]
-                current[keys[-1]] = value
-                atomic_yaml_write(config_path, user_config)
-                return True
-            except Exception as e:
-                logger.error("Failed to save config key %s: %s", key_path, e)
-                return False
-
+        service_tier = self._resolve_session_service_tier(session_key)
         if not args or args == "status":
-            status = t("gateway.fast.status_fast") if self._service_tier == "priority" else t("gateway.fast.status_normal")
+            status = (
+                t("gateway.fast.status_fast")
+                if service_tier == "priority"
+                else t("gateway.fast.status_normal")
+            )
             return t("gateway.fast.status", mode=status)
 
+        if session_key in (getattr(self, "_running_agents", {}) or {}):
+            return "Session busy — interrupt the current turn before changing fast mode."
+
         if args in {"fast", "on"}:
-            self._service_tier = "priority"
-            saved_value = "fast"
+            service_tier = "priority"
             label = t("gateway.fast.label_fast")
         elif args in {"normal", "off"}:
-            self._service_tier = None
-            saved_value = "normal"
+            service_tier = None
             label = t("gateway.fast.label_normal")
         else:
             return t("gateway.fast.unknown_arg", arg=args)
 
-        if _save_config_key("agent.service_tier", saved_value):
-            return t("gateway.fast.saved", label=label)
+        try:
+            validate_fast_choice(model_controls, service_tier == "priority")
+        except Exception as exc:
+            return str(exc)
+
+        self._set_session_service_tier_override(session_key, service_tier)
+        self._evict_cached_agent(session_key)
         return t("gateway.fast.session_only", label=label)
 
     async def _handle_yolo_command(self, event: MessageEvent) -> Union[str, EphemeralReply]:
@@ -3534,6 +3636,7 @@ class GatewaySlashCommandsMixin:
         if isinstance(_overrides, dict):
             _overrides.pop(session_key, None)
         self._set_session_reasoning_override(session_key, None)
+        self._clear_session_service_tier_override(session_key)
         _pending_notes = getattr(self, "_pending_model_notes", None)
         if isinstance(_pending_notes, dict):
             _pending_notes.pop(session_key, None)

@@ -25,6 +25,13 @@ import type {
 } from '@/hermes'
 import { useI18n } from '@/i18n'
 import { AlertTriangle, Cpu, Loader2 } from '@/lib/icons'
+import {
+  effectiveReasoningValue,
+  fastIsSelectable,
+  fixedFastLabel,
+  fixedReasoningLabel,
+  reasoningChoices
+} from '@/lib/model-control-policy'
 import { cn } from '@/lib/utils'
 import { notifyError } from '@/store/notifications'
 import { startManualLocalEndpoint, startManualProviderOAuth } from '@/store/onboarding'
@@ -130,6 +137,7 @@ export function ModelSettings({ onMainModelChanged }: ModelSettingsProps) {
   const [error, setError] = useState('')
   const [mainModel, setMainModel] = useState<{ model: string; provider: string } | null>(null)
   const [providers, setProviders] = useState<ModelOptionProvider[]>([])
+  const [configWritable, setConfigWritable] = useState(true)
   const [selectedProvider, setSelectedProvider] = useState('')
   const [selectedModel, setSelectedModel] = useState('')
   const [auxiliary, setAuxiliary] = useState<AuxiliaryModelsResponse | null>(null)
@@ -165,6 +173,7 @@ export function ModelSettings({ onMainModelChanged }: ModelSettingsProps) {
 
       setMainModel({ model: modelInfo.model, provider: modelInfo.provider })
       setProviders(modelOptions.providers || [])
+      setConfigWritable(modelOptions.config_writable !== false)
       setSelectedProvider(prev => prev || modelInfo.provider)
       setSelectedModel(prev => prev || modelInfo.model)
       setAuxiliary(auxiliaryModels)
@@ -191,9 +200,7 @@ export function ModelSettings({ onMainModelChanged }: ModelSettingsProps) {
   // MoA reference/aggregator slots must never be the moa virtual provider —
   // that would create a recursive MoA tree (the backend rejects it on save).
   // Hide it from the slot selectors so it isn't offered as a dead choice.
-  const moaSlotProviderOptions = providerOptions.filter(
-    provider => (provider.slug || '').toLowerCase() !== 'moa'
-  )
+  const moaSlotProviderOptions = providerOptions.filter(provider => (provider.slug || '').toLowerCase() !== 'moa')
 
   const selectedProviderRow = useMemo(
     () => providers.find(provider => provider.slug === selectedProvider),
@@ -299,20 +306,27 @@ export function ModelSettings({ onMainModelChanged }: ModelSettingsProps) {
   // reasoning/speed controls the same way the composer picker gates per-model
   // edits (reasoning defaults on, fast defaults off when unreported).
   const mainCaps = useMemo(() => {
-    const row = providers.find(provider => provider.slug === mainModel?.provider)
+    const providerKey = String(mainModel?.provider ?? '').replace(/^custom:/i, '')
+    const row = providers.find(provider => provider.slug === mainModel?.provider || provider.slug === providerKey)
 
     return mainModel ? row?.capabilities?.[mainModel.model] : undefined
   }, [providers, mainModel])
 
-  const reasoningSupported = mainCaps?.reasoning ?? true
-  const fastSupported = mainCaps?.fast ?? false
+  const allowedEfforts = reasoningChoices(mainCaps)
+  const fixedEffortLabel = fixedReasoningLabel(mainCaps)
+  const fixedFast = fixedFastLabel(mainCaps)
+  const reasoningSupported = allowedEfforts.length > 0 || !!fixedEffortLabel
+  const fastSupported = fastIsSelectable(mainCaps)
 
   // Hand-written `reasoning_effort: false`/`off` reaches us as boolean false
   // ("false" once stringified) — show it as Off, not an empty select.
   const rawEffort = String(getNested(config ?? {}, 'agent.reasoning_effort') ?? '')
     .trim()
     .toLowerCase()
-  const effortValue = rawEffort === 'false' || rawEffort === 'disabled' ? 'none' : rawEffort || 'medium'
+  const effortValue = effectiveReasoningValue(
+    mainCaps,
+    rawEffort === 'false' || rawEffort === 'disabled' ? 'none' : rawEffort || 'medium'
+  )
 
   const fastOn = isFastTier(getNested(config ?? {}, 'agent.service_tier'))
 
@@ -320,7 +334,7 @@ export function ModelSettings({ onMainModelChanged }: ModelSettingsProps) {
   // (PUT /api/config replaces it) — optimistic, with rollback on failure.
   const writeAgentDefault = useCallback(
     async (key: string, value: string) => {
-      if (!config) {
+      if (!config || !configWritable) {
         return
       }
 
@@ -335,7 +349,7 @@ export function ModelSettings({ onMainModelChanged }: ModelSettingsProps) {
         notifyError(err, m.defaultsFailed)
       }
     },
-    [config, m.defaultsFailed]
+    [config, configWritable, m.defaultsFailed]
   )
 
   // Paste an API key for the selected `api_key` provider, persist it, then
@@ -510,7 +524,10 @@ export function ModelSettings({ onMainModelChanged }: ModelSettingsProps) {
   }
 
   return (
-    <div className="grid gap-6">
+    <fieldset className="grid gap-6" disabled={!configWritable}>
+      {!configWritable && (
+        <p className="text-xs text-muted-foreground">Managed by the administrator — model settings are read-only.</p>
+      )}
       <section>
         <p className="mb-3 text-xs text-muted-foreground">{m.appliesDesc}</p>
         <div className="flex flex-wrap items-center gap-2">
@@ -588,10 +605,10 @@ export function ModelSettings({ onMainModelChanged }: ModelSettingsProps) {
               : `${selectedProviderRow?.name} signs in through your browser — Hermes runs the flow for you.`}
           </p>
         )}
-        {config && mainModel && (reasoningSupported || fastSupported) && (
+        {config && mainModel && (reasoningSupported || fastSupported || fixedFast) && (
           <div className="mt-3 flex flex-wrap items-center gap-x-6 gap-y-3">
             <span className="text-xs text-muted-foreground">{m.defaultsLabel}</span>
-            {reasoningSupported && (
+            {allowedEfforts.length > 0 && (
               <div className="flex items-center gap-2 text-xs">
                 {m.reasoning}
                 <Select
@@ -602,7 +619,7 @@ export function ModelSettings({ onMainModelChanged }: ModelSettingsProps) {
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
-                    {EFFORT_VALUES.map(value => (
+                    {EFFORT_VALUES.filter(value => allowedEfforts.includes(value)).map(value => (
                       <SelectItem key={value} value={value}>
                         {value === 'none' ? m.reasoningOff : t.shell.modelOptions[effortLabelKey(value)]}
                       </SelectItem>
@@ -611,6 +628,8 @@ export function ModelSettings({ onMainModelChanged }: ModelSettingsProps) {
                 </Select>
               </div>
             )}
+            {fixedEffortLabel && <span className="text-xs text-muted-foreground">{fixedEffortLabel}</span>}
+            {fixedFast && <span className="text-xs text-muted-foreground">{fixedFast}</span>}
             {fastSupported && (
               <label className="flex items-center gap-2 text-xs">
                 {t.shell.modelOptions.fast}
@@ -987,6 +1006,6 @@ export function ModelSettings({ onMainModelChanged }: ModelSettingsProps) {
           </div>
         </section>
       )}
-    </div>
+    </fieldset>
   )
 }

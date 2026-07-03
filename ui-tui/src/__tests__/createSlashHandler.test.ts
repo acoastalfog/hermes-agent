@@ -240,6 +240,19 @@ describe('createSlashHandler', () => {
     })
   })
 
+  it('reads bare /reasoning status from the active session', async () => {
+    patchUiState({ sid: 'sid-abc' })
+    const rpc = vi.fn(() => Promise.resolve({ value: 'low', display: 'hide' }))
+    const ctx = buildCtx({ gateway: { ...buildGateway(), rpc } })
+
+    expect(createSlashHandler(ctx)('/reasoning')).toBe(true)
+
+    await vi.waitFor(() => {
+      expect(rpc).toHaveBeenCalledWith('config.get', { key: 'reasoning', session_id: 'sid-abc' })
+      expect(ctx.transcript.sys).toHaveBeenCalledWith('reasoning: low · display hide')
+    })
+  })
+
   it('applies /reasoning show to the thinking section immediately', async () => {
     patchUiState({ sections: { thinking: 'hidden' }, showReasoning: false, sid: 'sid-abc' })
 

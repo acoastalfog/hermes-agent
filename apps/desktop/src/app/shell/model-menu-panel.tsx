@@ -24,8 +24,14 @@ import {
   modelDisplayParts,
   reasoningEffortLabel
 } from '@/lib/model-status-label'
+import {
+  effectiveReasoningValue,
+  fastIsSelectable,
+  fixedFastLabel,
+  fixedReasoningLabel,
+  reasoningChoices
+} from '@/lib/model-control-policy'
 import { cn } from '@/lib/utils'
-import { $modelPresets, applyModelPreset, modelPresetKey } from '@/store/model-presets'
 import {
   $visibleModels,
   collapseModelFamilies,
@@ -40,7 +46,9 @@ import {
   $currentFastMode,
   $currentModel,
   $currentProvider,
-  $currentReasoningEffort
+  $currentReasoningEffort,
+  setCurrentFastMode,
+  setCurrentReasoningEffort
 } from '@/store/session'
 import type { MoaConfigResponse, ModelOptionProvider, ModelOptionsResponse } from '@/types/hermes'
 
@@ -77,7 +85,6 @@ export function ModelMenuPanel({ gateway, onSelectModel, requestGateway }: Model
   const currentModel = useStore($currentModel)
   const currentProvider = useStore($currentProvider)
   const currentReasoningEffort = useStore($currentReasoningEffort)
-  const modelPresets = useStore($modelPresets)
   const visibleModels = useStore($visibleModels)
 
   const modelOptions = useQuery({
@@ -158,25 +165,14 @@ export function ModelMenuPanel({ gateway, onSelectModel, requestGateway }: Model
   // session (effort/fast), gated by capability. Unset → Hermes defaults.
   const selectFamily = async (family: ModelFamily, provider: ModelOptionProvider) => {
     const caps = provider.capabilities?.[family.id]
-    const preset = modelPresets[modelPresetKey(provider.slug, family.id)] ?? {}
-
-    // Variant-fast models (no speed param) express "fast" as a separate `-fast`
-    // id, so honor the saved preset by selecting that sibling. Param-fast is
-    // applied via applyModelPreset below instead.
-    const variantFast = !(caps?.fast ?? false) && !!family.fastId
-    const targetId = variantFast && preset.fast === true ? family.fastId! : family.id
-
-    if ((await switchTo(targetId, provider.slug)) === false) {
+    if ((await switchTo(family.id, provider.slug)) === false) {
       return
     }
-
-    await applyModelPreset(
-      {
-        effort: (caps?.reasoning ?? true) ? (preset.effort ?? 'medium') : undefined,
-        fast: (caps?.fast ?? false) ? (preset.fast ?? false) : undefined
-      },
-      { failMessage: t.shell.modelOptions.updateFailed, request: requestGateway, sessionId: activeSessionId }
-    )
+    if (!activeSessionId && caps?.controls) {
+      setCurrentReasoningEffort(effectiveReasoningValue(caps))
+      const fast = caps.controls.fast
+      setCurrentFastMode(fast.mode === 'fixed' ? fast.value : fast.mode === 'selectable' ? fast.default : false)
+    }
   }
 
   // Selecting a MoA preset switches the session to it PERSISTENTLY, using the
@@ -250,20 +246,18 @@ export function ModelMenuPanel({ gateway, onSelectModel, requestGateway }: Model
                 // the active model, otherwise its remembered preset (Hermes
                 // defaults when unset). Row label AND submenu read from these so
                 // they never disagree.
-                const preset = modelPresets[modelPresetKey(group.provider.slug, family.id)] ?? {}
-                const effEffort = isCurrent ? currentReasoningEffort : (preset.effort ?? '')
-                const effFast = isCurrent ? currentFastMode : (preset.fast ?? false)
+                const effEffort = isCurrent ? effectiveReasoningValue(caps, currentReasoningEffort) : ''
+                const effFast = isCurrent ? currentFastMode : false
 
-                const fastControl = resolveFastControl(
-                  activeId ?? family.id,
-                  group.provider.models ?? [],
-                  caps?.fast ?? false,
-                  effFast
-                )
+                const fastControl = fastIsSelectable(caps)
+                  ? resolveFastControl(activeId ?? family.id, group.provider.models ?? [], caps?.fast ?? false, effFast)
+                  : ({ kind: 'none' } as const)
 
                 const meta = [
+                  fixedReasoningLabel(caps),
+                  fixedFastLabel(caps),
                   fastControl.kind !== 'none' && fastControl.on ? copy.fast : null,
-                  (caps?.reasoning ?? true) ? reasoningEffortLabel(effEffort) || copy.medium : null
+                  reasoningChoices(caps).length > 0 ? reasoningEffortLabel(effEffort) || copy.medium : null
                 ]
                   .filter(Boolean)
                   .join(' ')
@@ -303,13 +297,13 @@ export function ModelMenuPanel({ gateway, onSelectModel, requestGateway }: Model
                       {isCurrent ? <Codicon className="ml-auto text-foreground" name="check" size="0.75rem" /> : null}
                     </DropdownMenuSubTrigger>
                     <ModelEditSubmenu
+                      capabilities={caps}
                       effort={effEffort}
                       fastControl={fastControl}
                       isActive={isCurrent}
                       model={family.id}
                       onSelectModel={nextModel => switchTo(nextModel, group.provider.slug)}
                       provider={group.provider.slug}
-                      reasoning={caps?.reasoning ?? true}
                       requestGateway={requestGateway}
                     />
                   </DropdownMenuSub>
@@ -339,9 +333,7 @@ export function ModelMenuPanel({ gateway, onSelectModel, requestGateway }: Model
                 }}
               >
                 <span className="min-w-0 flex-1 truncate">MoA: {preset}</span>
-                {isCurrentMoa ? (
-                  <Codicon className="ml-auto text-foreground" name="check" size="0.75rem" />
-                ) : null}
+                {isCurrentMoa ? <Codicon className="ml-auto text-foreground" name="check" size="0.75rem" /> : null}
               </DropdownMenuItem>
             )
           })}

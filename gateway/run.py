@@ -41,7 +41,7 @@ import threading
 import time
 import sqlite3
 from collections import OrderedDict
-from contextvars import copy_context
+from contextvars import ContextVar, copy_context
 from pathlib import Path
 from datetime import datetime
 from typing import Callable, Dict, Optional, Any, List, Union
@@ -68,6 +68,10 @@ _AGENT_CACHE_IDLE_TTL_SECS = 3600.0  # evict agents idle for >1h
 _PLATFORM_CONNECT_TIMEOUT_SECS_DEFAULT = 30.0
 _ADAPTER_DISCONNECT_TIMEOUT_SECS_DEFAULT = 5.0
 _TELEGRAM_COMMAND_MENTION_RE = re.compile(r"(?<![\w:/])/([A-Za-z0-9][A-Za-z0-9_-]*)")
+_SERVICE_TIER_INHERIT = object()
+_TURN_SERVICE_TIER: ContextVar[object] = ContextVar(
+    "gateway_turn_service_tier", default=_SERVICE_TIER_INHERIT
+)
 
 _TELEGRAM_NOISY_STATUS_RE = re.compile(
     r"("  # transient/auxiliary status that should stay in logs, not gateway chats
@@ -2605,6 +2609,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
     _restart_task: Optional[asyncio.Task] = None
     _session_model_overrides: Dict[str, Dict[str, str]] = {}
     _session_reasoning_overrides: Dict[str, Dict[str, Any]] = {}
+    _session_service_tier_overrides: Dict[str, Optional[str]] = {}
     _startup_restore_in_progress: bool = False
 
     def __init__(self, config: Optional[GatewayConfig] = None):
@@ -2774,6 +2779,9 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         # Per-session reasoning effort overrides from /reasoning.
         # Key: session_key, Value: parsed reasoning config dict.
         self._session_reasoning_overrides: Dict[str, Dict[str, Any]] = {}
+        # A stored None is an explicit normal-mode override, distinct from a
+        # missing entry that inherits agent.service_tier.
+        self._session_service_tier_overrides: Dict[str, Optional[str]] = {}
         self._kanban_notifier_profile = self._active_profile_name()
         # Teams meeting pipeline runtime (bound later when msgraph_webhook adapter exists).
         self._teams_pipeline_runtime = None
@@ -3645,7 +3653,12 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
         return model, runtime_kwargs
 
-    def _resolve_turn_agent_config(self, user_message: str, model: str, runtime_kwargs: dict) -> dict:
+    def _resolve_turn_agent_config(
+        self,
+        user_message: str,
+        model: str,
+        runtime_kwargs: dict,
+    ) -> dict:
         """Build the effective model/runtime config for a single turn.
 
         Always uses the session's primary model/provider.  If `/fast` is
@@ -3678,7 +3691,9 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             ),
         }
 
-        service_tier = getattr(self, "_service_tier", None)
+        service_tier = _TURN_SERVICE_TIER.get()
+        if service_tier is _SERVICE_TIER_INHERIT:
+            service_tier = getattr(self, "_service_tier", None)
         if not service_tier:
             route["request_overrides"] = {}
             return route
@@ -4537,6 +4552,83 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             return overrides[resolved_session_key]
         return self._load_reasoning_config()
 
+    def _resolve_session_model_control_policy(
+        self,
+        *,
+        source: Optional[SessionSource] = None,
+        session_key: Optional[str] = None,
+    ) -> dict | None:
+        """Resolve structured controls without changing the runtime route."""
+        from hermes_cli.model_controls import get_model_control_policy
+
+        cfg = _load_gateway_runtime_config()
+        model_cfg = cfg.get("model") if isinstance(cfg.get("model"), dict) else {}
+        resolved_key = session_key
+        if not resolved_key and source is not None:
+            resolved_key = self._session_key_for_source(source)
+        override = (getattr(self, "_session_model_overrides", {}) or {}).get(
+            resolved_key or "", {}
+        )
+        model = str(
+            override.get("model")
+            or model_cfg.get("default")
+            or _resolve_gateway_model(cfg)
+            or ""
+        ).strip()
+        provider = str(override.get("provider") or "").strip()
+        if not provider or provider.lower() == "custom":
+            provider = str(model_cfg.get("provider") or provider).strip()
+        return get_model_control_policy(cfg, provider, model)
+
+    def _reconciled_session_model_controls(
+        self,
+        session_key: str,
+        *,
+        provider: str,
+        model: str,
+    ) -> dict | None:
+        """Validate a switched model's policy and derive its session state."""
+        from hermes_cli.model_controls import (
+            get_model_control_policy,
+            reconcile_fast_enabled,
+            reconcile_reasoning_config,
+        )
+
+        cfg = _load_gateway_runtime_config()
+        policy = get_model_control_policy(cfg, provider, model)
+        if policy is None:
+            return None
+
+        reasoning = reconcile_reasoning_config(
+            policy,
+            self._resolve_session_reasoning_config(session_key=session_key),
+        )
+        fast = reconcile_fast_enabled(
+            policy,
+            self._resolve_session_service_tier(session_key) == "priority",
+        )
+        return {
+            "reasoning": reasoning,
+            "service_tier": "priority" if fast else None,
+        }
+
+    def _apply_reconciled_session_model_controls(
+        self,
+        session_key: str,
+        controls: dict | None,
+        *,
+        agent=None,
+    ) -> None:
+        if controls is None:
+            return
+        reasoning = controls.get("reasoning")
+        service_tier = controls.get("service_tier")
+        self._set_session_reasoning_override(session_key, reasoning)
+        self._set_session_service_tier_override(session_key, service_tier)
+        if agent is not None:
+            agent.reasoning_config = reasoning
+            agent.service_tier = service_tier
+
     def _set_session_reasoning_override(
         self,
         session_key: str,
@@ -4551,6 +4643,26 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             self._session_reasoning_overrides.pop(session_key, None)
         else:
             self._session_reasoning_overrides[session_key] = dict(reasoning_config)
+
+    def _resolve_session_service_tier(self, session_key: str) -> str | None:
+        overrides = getattr(self, "_session_service_tier_overrides", {}) or {}
+        if session_key in overrides:
+            return overrides[session_key]
+        return self._load_service_tier()
+
+    def _set_session_service_tier_override(
+        self, session_key: str, service_tier: str | None
+    ) -> None:
+        if not session_key:
+            return
+        if not hasattr(self, "_session_service_tier_overrides"):
+            self._session_service_tier_overrides = {}
+        self._session_service_tier_overrides[session_key] = service_tier
+
+    def _clear_session_service_tier_override(self, session_key: str) -> None:
+        overrides = getattr(self, "_session_service_tier_overrides", None)
+        if isinstance(overrides, dict):
+            overrides.pop(session_key, None)
 
     @staticmethod
     def _load_service_tier() -> str | None:
@@ -7283,6 +7395,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                         # finalization, /new, and /reset clear them.)
                         self._session_model_overrides.pop(key, None)
                         self._set_session_reasoning_override(key, None)
+                        self._clear_session_service_tier_override(key)
                         if hasattr(self, "_pending_model_notes"):
                             self._pending_model_notes.pop(key, None)
                         _pending_approvals = getattr(self, "_pending_approvals", None)
@@ -10229,6 +10342,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             # or a queued "/model switched" note.
             self._session_model_overrides.pop(session_key, None)
             self._set_session_reasoning_override(session_key, None)
+            self._clear_session_service_tier_override(session_key)
             if hasattr(self, "_pending_model_notes"):
                 self._pending_model_notes.pop(session_key, None)
             # Evict the cached agent so the fresh session does not inherit the
@@ -11192,6 +11306,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 self._evict_cached_agent(session_key)
                 self._session_model_overrides.pop(session_key, None)
                 self._set_session_reasoning_override(session_key, None)
+                self._clear_session_service_tier_override(session_key)
                 if hasattr(self, "_pending_model_notes"):
                     self._pending_model_notes.pop(session_key, None)
                 if new_entry is not None:
@@ -12601,8 +12716,13 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             max_iterations = _current_max_iterations()
             reasoning_config = self._resolve_session_reasoning_config(source=source)
             self._reasoning_config = reasoning_config
-            self._service_tier = self._load_service_tier()
-            turn_route = self._resolve_turn_agent_config(prompt, model, runtime_kwargs)
+            session_key = self._session_key_for_source(source)
+            service_tier = self._resolve_session_service_tier(session_key)
+            tier_token = _TURN_SERVICE_TIER.set(service_tier)
+            try:
+                turn_route = self._resolve_turn_agent_config(prompt, model, runtime_kwargs)
+            finally:
+                _TURN_SERVICE_TIER.reset(tier_token)
 
             # Enrich the prompt with image descriptions so the background
             # agent can see user-attached images (same as the main flow).
@@ -12631,7 +12751,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     enabled_toolsets=enabled_toolsets,
                     disabled_toolsets=disabled_toolsets,
                     reasoning_config=reasoning_config,
-                    service_tier=self._service_tier,
+                    service_tier=service_tier,
                     request_overrides=turn_route.get("request_overrides"),
                     providers_allowed=pr.get("only"),
                     providers_ignored=pr.get("ignore"),
@@ -16810,7 +16930,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 session_key=session_key,
             )
             self._reasoning_config = reasoning_config
-            self._service_tier = self._load_service_tier()
+            service_tier = self._resolve_session_service_tier(session_key)
             # Set up stream consumer for token streaming or interim commentary.
             _stream_consumer = None
             _stream_delta_cb = None
@@ -16924,7 +17044,11 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     log_message="interim_assistant_callback scheduling error",
                 )
 
-            turn_route = self._resolve_turn_agent_config(message, model, runtime_kwargs)
+            tier_token = _TURN_SERVICE_TIER.set(service_tier)
+            try:
+                turn_route = self._resolve_turn_agent_config(message, model, runtime_kwargs)
+            finally:
+                _TURN_SERVICE_TIER.reset(tier_token)
 
             # Check agent cache — reuse the AIAgent from the previous message
             # in this session to preserve the frozen system prompt and tool
@@ -17062,7 +17186,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     ephemeral_system_prompt=combined_ephemeral or None,
                     prefill_messages=self._prefill_messages or None,
                     reasoning_config=reasoning_config,
-                    service_tier=self._service_tier,
+                    service_tier=service_tier,
                     request_overrides=turn_route.get("request_overrides"),
                     providers_allowed=pr.get("only"),
                     providers_ignored=pr.get("ignore"),
@@ -17149,7 +17273,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             agent.notice_clear_callback = None
             agent.event_callback = _event_callback_sync
             agent.reasoning_config = reasoning_config
-            agent.service_tier = self._service_tier
+            agent.service_tier = service_tier
             agent.request_overrides = turn_route.get("request_overrides") or {}
 
             _bg_review_release = threading.Event()

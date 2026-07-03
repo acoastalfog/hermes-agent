@@ -67,6 +67,9 @@ def _make_runner():
     runner._agent_cache = {}
     runner._agent_cache_lock = threading.Lock()
     runner._session_model_overrides = {}
+    runner._session_reasoning_overrides = {}
+    runner._session_service_tier_overrides = {}
+    runner._evict_cached_agent = lambda session_key: None
     runner.hooks = SimpleNamespace(loaded_hooks=False)
     runner.config = SimpleNamespace(streaming=None)
     runner.session_store = SimpleNamespace(
@@ -130,7 +133,7 @@ def test_turn_route_skips_priority_processing_for_unsupported_models():
 
 
 @pytest.mark.asyncio
-async def test_handle_fast_command_persists_config(monkeypatch, tmp_path):
+async def test_handle_fast_command_is_session_local(monkeypatch, tmp_path):
     runner = _make_runner()
 
     monkeypatch.setattr(gateway_run, "_hermes_home", tmp_path)
@@ -140,10 +143,134 @@ async def test_handle_fast_command_persists_config(monkeypatch, tmp_path):
     response = await runner._handle_fast_command(_make_event("/fast fast"))
 
     assert "FAST" in response
-    assert runner._service_tier == "priority"
+    session_key = runner._session_key_for_source(_make_source())
+    assert runner._session_service_tier_overrides == {session_key: "priority"}
+    assert runner._service_tier is None
+    assert not (tmp_path / "config.yaml").exists()
 
-    saved = yaml.safe_load((tmp_path / "config.yaml").read_text(encoding="utf-8"))
-    assert saved["agent"]["service_tier"] == "fast"
+
+@pytest.mark.asyncio
+async def test_fast_override_does_not_leak_to_another_session(monkeypatch):
+    runner = _make_runner()
+    monkeypatch.setattr(gateway_run, "_load_gateway_config", lambda: {})
+    monkeypatch.setattr(
+        gateway_run, "_resolve_gateway_model", lambda config=None: "gpt-5.4"
+    )
+
+    await runner._handle_fast_command(_make_event("/fast fast"))
+
+    first = runner._session_key_for_source(_make_source())
+    second = first.replace(":12345", ":67890")
+    assert runner._resolve_session_service_tier(first) == "priority"
+    assert runner._resolve_session_service_tier(second) is None
+
+
+@pytest.mark.asyncio
+async def test_fast_uses_the_active_session_model_for_legacy_capability(monkeypatch):
+    runner = _make_runner()
+    session_key = runner._session_key_for_source(_make_source())
+    runner._session_model_overrides[session_key] = {
+        "model": "gpt-5.4",
+        "provider": "openai",
+    }
+    monkeypatch.setattr(gateway_run, "_load_gateway_config", lambda: {})
+    monkeypatch.setattr(
+        gateway_run,
+        "_resolve_gateway_model",
+        lambda config=None: "gpt-5.3-codex",
+    )
+
+    response = await runner._handle_fast_command(_make_event("/fast fast"))
+
+    assert "FAST" in response
+    assert runner._session_service_tier_overrides[session_key] == "priority"
+
+
+def test_model_switch_reconciles_declared_reasoning_and_fast(monkeypatch):
+    runner = _make_runner()
+    session_key = runner._session_key_for_source(_make_source())
+    runner._session_reasoning_overrides[session_key] = {
+        "enabled": True,
+        "effort": "high",
+    }
+    cfg = {
+        "providers": {
+            "candidate": {
+                "models": {
+                    "fixed-model": {
+                        "session_controls": {
+                            "reasoning": {
+                                "mode": "fixed",
+                                "value": "low",
+                                "label": "Fixed Low",
+                            },
+                            "fast": {
+                                "mode": "fixed",
+                                "value": True,
+                                "label": "Fast route",
+                            },
+                        }
+                    }
+                }
+            }
+        }
+    }
+    monkeypatch.setattr(gateway_run, "_load_gateway_runtime_config", lambda: cfg)
+
+    controls = runner._reconciled_session_model_controls(
+        session_key,
+        provider="candidate",
+        model="fixed-model",
+    )
+    agent = SimpleNamespace(reasoning_config=None, service_tier=None)
+    runner._apply_reconciled_session_model_controls(
+        session_key,
+        controls,
+        agent=agent,
+    )
+
+    assert agent.reasoning_config == {"enabled": True, "effort": "low"}
+    assert agent.service_tier == "priority"
+    assert runner._session_reasoning_overrides[session_key] == agent.reasoning_config
+    assert runner._session_service_tier_overrides[session_key] == "priority"
+
+
+@pytest.mark.asyncio
+async def test_structured_policy_rejects_fast_without_config_mutation(monkeypatch, tmp_path):
+    runner = _make_runner()
+    cfg = {
+        "model": {"provider": "custom:helix-gpt-5.5", "default": "gpt-5.5"},
+        "agent": {"reasoning_effort": "high"},
+        "providers": {
+            "helix-gpt-5.5": {
+                "models": {
+                    "gpt-5.5": {
+                        "session_controls": {
+                            "reasoning": {
+                                "mode": "selectable",
+                                "allowed": ["low", "medium", "high"],
+                                "default": "high",
+                            },
+                            "fast": {"mode": "none"},
+                        }
+                    }
+                }
+            }
+        },
+    }
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
+    before = config_path.read_bytes()
+    monkeypatch.setattr(gateway_run, "_hermes_home", tmp_path)
+    monkeypatch.setattr(gateway_run, "_load_gateway_config", lambda: cfg)
+    monkeypatch.setattr(gateway_run, "_load_gateway_runtime_config", lambda: cfg)
+    monkeypatch.setattr(gateway_run, "_resolve_gateway_model", lambda config=None: "gpt-5.5")
+
+    response = await runner._handle_fast_command(_make_event("/fast fast"))
+
+    assert "only available" in response.lower()
+    assert runner._service_tier is None
+    assert config_path.read_bytes() == before
 
 
 @pytest.mark.asyncio

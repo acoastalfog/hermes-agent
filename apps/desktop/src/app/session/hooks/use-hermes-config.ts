@@ -10,7 +10,8 @@ import {
   setCurrentPersonality,
   setCurrentReasoningEffort,
   setCurrentServiceTier,
-  setIntroPersonality
+  setIntroPersonality,
+  setProfileSessionDefaults
 } from '@/store/session'
 import { applyAutoSpeakFromConfig } from '@/store/voice-prefs'
 
@@ -76,10 +77,13 @@ export function useHermesConfig({ activeSessionIdRef, refreshProjectBranch }: He
 
       const reasoning = normalizeConfigEffort(config.agent?.reasoning_effort)
       const tier = (config.agent?.service_tier ?? '').trim()
+      const fast = FAST_TIERS.has(tier.toLowerCase())
+
+      setProfileSessionDefaults({ effort: reasoning, fast })
 
       setCurrentReasoningEffort(prev => (activeSessionIdRef.current ? prev : reasoning))
       setCurrentServiceTier(prev => (activeSessionIdRef.current ? prev : tier))
-      setCurrentFastMode(prev => (activeSessionIdRef.current ? prev : FAST_TIERS.has(tier.toLowerCase())))
+      setCurrentFastMode(prev => (activeSessionIdRef.current ? prev : fast))
 
       setVoiceMaxRecordingSeconds(recordingLimit(config.voice?.max_recording_seconds))
       setSttEnabled(config.stt?.enabled !== false)

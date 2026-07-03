@@ -2581,7 +2581,7 @@ def test_config_set_yolo_global_scope_honors_explicit_value(tmp_path, monkeypatc
     assert yaml.safe_load(cfg_path.read_text())["approvals"]["mode"] == "off"
 
 
-def test_config_set_fast_updates_live_agent_and_config(monkeypatch):
+def test_config_set_fast_updates_only_live_session(monkeypatch):
     writes = []
     emits = []
     agent = types.SimpleNamespace(
@@ -2615,7 +2615,7 @@ def test_config_set_fast_updates_live_agent_and_config(monkeypatch):
             "foo": "bar",
             "service_tier": "priority",
         }
-        assert ("agent.service_tier", "fast") in writes
+        assert writes == []
         assert ("session.info", "sid", {"model": "x"}) in emits
 
         resp_normal = server.handle_request(
@@ -2628,7 +2628,7 @@ def test_config_set_fast_updates_live_agent_and_config(monkeypatch):
         assert resp_normal["result"]["value"] == "normal"
         assert agent.service_tier is None
         assert agent.request_overrides == {"foo": "bar"}
-        assert ("agent.service_tier", "normal") in writes
+        assert writes == []
     finally:
         server._sessions.pop("sid", None)
 
@@ -2657,6 +2657,48 @@ def test_config_set_fast_status_is_non_mutating(monkeypatch):
         assert emits == []
     finally:
         server._sessions.pop("sid", None)
+
+
+def test_config_get_fast_honors_explicit_session_normal(monkeypatch):
+    agent = types.SimpleNamespace(service_tier=None)
+    server._sessions["sid"] = _session(agent=agent)
+    monkeypatch.setattr(server, "_load_service_tier", lambda: "priority")
+
+    try:
+        resp = server.handle_request(
+            {
+                "id": "1",
+                "method": "config.get",
+                "params": {"session_id": "sid", "key": "fast"},
+            }
+        )
+        assert resp["result"]["value"] == "normal"
+    finally:
+        server._sessions.pop("sid", None)
+
+
+def test_managed_config_set_rejects_persistent_writes_before_mutation(
+    tmp_path, monkeypatch
+):
+    import yaml
+
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(yaml.safe_dump({"display": {"tui_status_indicator": "ascii"}}))
+    before = cfg_path.read_bytes()
+    monkeypatch.setattr(server, "_hermes_home", tmp_path)
+    monkeypatch.setattr("hermes_cli.config.is_managed", lambda: True)
+
+    resp = server.handle_request(
+        {
+            "id": "1",
+            "method": "config.set",
+            "params": {"key": "indicator", "value": "emoji"},
+        }
+    )
+
+    assert resp["error"]["code"] == 4006
+    assert "read-only" in resp["error"]["message"]
+    assert cfg_path.read_bytes() == before
 
 
 def test_config_set_fast_rejects_unsupported_model(monkeypatch):

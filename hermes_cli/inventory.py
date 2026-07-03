@@ -223,11 +223,17 @@ def build_models_payload(
     if capabilities:
         _apply_capabilities(rows)
 
-    return {
+    payload = {
         "providers": rows,
         "model": ctx.current_model,
         "provider": ctx.current_provider,
     }
+    if capabilities:
+        from hermes_cli.config import is_managed
+
+        payload["managed"] = bool(is_managed())
+        payload["config_writable"] = not payload["managed"]
+    return payload
 
 
 def _apply_capabilities(rows: list[dict]) -> None:
@@ -239,7 +245,14 @@ def _apply_capabilities(rows: list[dict]) -> None:
     no-op on models that ignore it, whereas hiding it from a capable-but-
     uncatalogued model is the worse failure.
     """
+    from hermes_cli.config import load_config
+    from hermes_cli.model_controls import (
+        ModelControlPolicyError,
+        get_model_control_policy,
+    )
     from hermes_cli.models import model_supports_fast_mode
+
+    config = load_config()
 
     try:
         from agent.models_dev import get_model_capabilities
@@ -251,6 +264,26 @@ def _apply_capabilities(rows: list[dict]) -> None:
         caps: dict[str, dict[str, bool]] = {}
 
         for model in row.get("models") or []:
+            try:
+                controls = get_model_control_policy(config, slug, model)
+            except ModelControlPolicyError:
+                # An explicit but malformed policy must never be blended with
+                # permissive legacy model-name/catalog heuristics.
+                caps[model] = {
+                    "fast": False,
+                    "reasoning": False,
+                    "controls_error": "invalid",
+                }
+                continue
+            if controls is not None:
+                # Old clients see conservative false values; structured-policy
+                # clients consume the authoritative controls object.
+                caps[model] = {
+                    "fast": False,
+                    "reasoning": False,
+                    "controls": controls,
+                }
+                continue
             reasoning = True
             if get_model_capabilities is not None and slug:
                 try:

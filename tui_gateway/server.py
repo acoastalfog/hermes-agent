@@ -1218,6 +1218,7 @@ def _start_agent_build(sid: str, session: dict) -> None:
                 if resume_sid := current.get("resume_session_id"):
                     kw["session_id"] = resume_sid
                 resume_overrides = current.get("resume_runtime_overrides")
+                model_override_snapshot = None
                 if isinstance(resume_overrides, dict) and resume_overrides:
                     # Cold deferred resume: restore the full persisted runtime
                     # identity (model/provider/base_url/api_mode/reasoning/tier)
@@ -1230,7 +1231,8 @@ def _start_agent_build(sid: str, session: dict) -> None:
                     # ride in as per-session overrides so the first build uses
                     # them directly (no global config, no build-then-switch).
                     if override := current.get("model_override"):
-                        kw["model_override"] = override
+                        model_override_snapshot = dict(override)
+                        kw["model_override"] = model_override_snapshot
                     if (reasoning := current.get("create_reasoning_override")) is not None:
                         kw["reasoning_config_override"] = reasoning
                     if (tier := current.get("create_service_tier_override")) is not None:
@@ -1241,7 +1243,32 @@ def _start_agent_build(sid: str, session: dict) -> None:
 
             # Session DB row deferred to first run_conversation() call.
             # pending_title applied post-first-message (see cli.exec handler).
-            current["agent"] = agent
+            # A config.set can land while _make_agent() is running. Serialize
+            # publication with session-control mutation and reconcile the
+            # latest values before exposing the agent; otherwise the older
+            # build snapshot can silently win and revert the user's effort.
+            with current.setdefault("agent_build_lock", threading.Lock()):
+                latest_override = current.get("model_override")
+                if (
+                    isinstance(latest_override, dict)
+                    and latest_override.get("model")
+                    and latest_override != model_override_snapshot
+                ):
+                    agent.switch_model(
+                        new_model=latest_override["model"],
+                        new_provider=(
+                            latest_override.get("provider")
+                            or getattr(agent, "provider", "")
+                        ),
+                        api_key=latest_override.get("api_key"),
+                        base_url=latest_override.get("base_url"),
+                        api_mode=latest_override.get("api_mode"),
+                    )
+                if (reasoning := current.get("create_reasoning_override")) is not None:
+                    agent.reasoning_config = reasoning
+                if (tier := current.get("create_service_tier_override")) is not None:
+                    _apply_session_service_tier(agent, tier)
+                current["agent"] = agent
             # Baseline for the per-turn config sync; the profile home
             # override is still active here.
             current["config_model_seen"] = _config_model_target()
@@ -1795,6 +1822,11 @@ def _apply_managed(cfg: dict) -> dict:
 def _save_cfg(cfg: dict):
     global _cfg_cache, _cfg_mtime, _cfg_path
 
+    from hermes_cli.config import is_managed
+
+    if is_managed():
+        raise ValueError("managed install — configuration is read-only")
+
     from utils import atomic_yaml_write
 
     path = _hermes_home / "config.yaml"
@@ -2170,6 +2202,9 @@ def _persist_live_session_runtime(session: dict | None) -> None:
             if isinstance(parsed, dict):
                 existing_config = parsed
         model_config = _runtime_model_config(agent, existing_config)
+        tier_marker = session.get("create_service_tier_override")
+        if tier_marker in {"normal", "priority"}:
+            model_config["service_tier"] = tier_marker
         model = str(getattr(agent, "model", "") or "").strip()
         if hasattr(db, "update_session_meta"):
             db.update_session_meta(session_key, json.dumps(model_config), model or None)
@@ -2326,6 +2361,30 @@ def _load_reasoning_config() -> dict | None:
     )
 
 
+def _session_model_control_policy(session: dict | None) -> dict | None:
+    """Resolve controls from the session's named provider and model."""
+    from hermes_cli.model_controls import get_model_control_policy
+
+    cfg = _load_cfg()
+    model_cfg = cfg.get("model") if isinstance(cfg.get("model"), dict) else {}
+    override = (session or {}).get("model_override")
+    override = override if isinstance(override, dict) else {}
+    agent = (session or {}).get("agent")
+    model = str(
+        override.get("model")
+        or getattr(agent, "model", "")
+        or model_cfg.get("default")
+        or ""
+    ).strip()
+    provider = str(
+        override.get("provider")
+        or model_cfg.get("provider")
+        or getattr(agent, "provider", "")
+        or ""
+    ).strip()
+    return get_model_control_policy(cfg, provider, model)
+
+
 def _load_service_tier() -> str | None:
     raw = (
         str((_load_cfg().get("agent") or {}).get("service_tier", "") or "")
@@ -2337,6 +2396,20 @@ def _load_service_tier() -> str | None:
     if raw in {"fast", "priority", "on"}:
         return "priority"
     return None
+
+
+def _apply_session_service_tier(agent, tier: str | None) -> None:
+    """Apply the session marker without leaking ``normal`` to the provider."""
+    enabled = tier == "priority"
+    agent.service_tier = "priority" if enabled else None
+    overrides = dict(getattr(agent, "request_overrides", {}) or {})
+    overrides.pop("service_tier", None)
+    overrides.pop("speed", None)
+    if enabled:
+        from hermes_cli.models import resolve_fast_mode_overrides
+
+        overrides.update(resolve_fast_mode_overrides(getattr(agent, "model", "")) or {})
+    agent.request_overrides = overrides
 
 
 def _load_provider_routing() -> dict:
@@ -2621,6 +2694,11 @@ def _apply_model_switch(
     persist_global = resolve_persist_behavior(is_global_flag, is_session)
     if not model_input:
         raise ValueError("model value required")
+    if persist_global:
+        from hermes_cli.config import is_managed
+
+        if is_managed():
+            raise ValueError("managed install — configuration is read-only")
 
     agent = session.get("agent")
     if agent:
@@ -2650,6 +2728,7 @@ def _apply_model_switch(
 
     # Load user-defined providers so switch_model can resolve named custom
     # endpoints (e.g. "ollama-launch") and validate against saved model lists.
+    cfg = {}
     user_provs = None
     custom_provs = None
     try:
@@ -2674,6 +2753,31 @@ def _apply_model_switch(
     )
     if not result.success:
         raise ValueError(result.error_message or "model switch failed")
+
+    # Resolve and validate explicit controls before mutating the live agent.
+    # Keep an already-valid session effort; otherwise adopt the new model's
+    # declared default/fixed state.  Provider routing itself remains owned by
+    # switch_model — controls are never an input to route selection.
+    from hermes_cli.model_controls import (
+        get_model_control_policy,
+        reconcile_fast_enabled,
+        reconcile_reasoning_config,
+    )
+
+    policy_provider = (
+        result.target_provider or explicit_provider or current_provider
+    )
+    model_controls = get_model_control_policy(cfg or {}, policy_provider, result.new_model)
+    current_reasoning = session.get("create_reasoning_override")
+    if current_reasoning is None and agent is not None:
+        current_reasoning = getattr(agent, "reasoning_config", None)
+    next_reasoning = reconcile_reasoning_config(model_controls, current_reasoning)
+    current_fast = bool(
+        getattr(agent, "service_tier", None) == "priority"
+        if agent is not None
+        else session.get("create_service_tier_override") == "priority"
+    )
+    next_fast = reconcile_fast_enabled(model_controls, current_fast)
 
     if agent:
         try:
@@ -2718,9 +2822,9 @@ def _apply_model_switch(
                 "confirm_message": confirm_msg,
             }
 
-    if agent:
+    def _switch_live_agent(target) -> None:
         try:
-            agent.switch_model(
+            target.switch_model(
                 new_model=result.new_model,
                 new_provider=result.target_provider,
                 api_key=result.api_key,
@@ -2738,37 +2842,55 @@ def _apply_model_switch(
             logger.warning("In-place model switch failed for TUI agent: %s", exc)
             raise ValueError(
                 f"Model switch to {result.new_model} failed ({exc}); "
-                f"staying on {getattr(agent, 'model', current_model)}."
+                f"staying on {getattr(target, 'model', current_model)}."
             ) from exc
+        if model_controls is not None:
+            target.reasoning_config = next_reasoning
+            session["create_reasoning_override"] = next_reasoning
+        if next_fast is not None:
+            tier = "priority" if next_fast else "normal"
+            _apply_session_service_tier(target, tier)
+            session["create_service_tier_override"] = tier
+
+    switched_agent = None
+    if agent:
+        _switch_live_agent(agent)
+        switched_agent = agent
+
+    # Record the switch as a PER-SESSION override so a later rebuild of THIS
+    # session (e.g. /new via _reset_session_agent, or resume) re-derives the
+    # user's chosen model/provider instead of falling back to global config.
+    # Serialize with lazy publication: if the build won the lock first, switch
+    # that newly-published agent here; otherwise publication sees this override
+    # and reconciles its stale construction snapshot before exposing the agent.
+    if pin_session_override and isinstance(session, dict):
+        with session.setdefault("agent_build_lock", threading.Lock()):
+            late_agent = session.get("agent")
+            if switched_agent is None and late_agent is not None:
+                _switch_live_agent(late_agent)
+                switched_agent = late_agent
+            session["model_override"] = {
+                "model": result.new_model,
+                "provider": result.target_provider,
+                "base_url": result.base_url,
+                "api_key": result.api_key,
+                "api_mode": result.api_mode,
+            }
+            if model_controls is not None:
+                session["create_reasoning_override"] = next_reasoning
+            if next_fast is not None:
+                session["create_service_tier_override"] = (
+                    "priority" if next_fast else "normal"
+                )
+
+    if switched_agent is not None:
         _restart_slash_worker(sid, session)
         _persist_live_session_runtime(session)
         _persist_live_session_system_prompt(session)
         _append_model_switch_marker(
             session, model=result.new_model, provider=result.target_provider
         )
-        _emit("session.info", sid, _session_info(agent, session))
-
-    # Record the switch as a PER-SESSION override so a later rebuild of THIS
-    # session (e.g. /new via _reset_session_agent, or resume) re-derives the
-    # user's chosen model/provider instead of falling back to global config.
-    #
-    # We deliberately do NOT write process-global env vars (HERMES_MODEL /
-    # HERMES_INFERENCE_MODEL / HERMES_TUI_PROVIDER / HERMES_INFERENCE_PROVIDER)
-    # here. The desktop backend hosts every same-profile session in ONE process,
-    # so mutating os.environ on a /model switch leaked the new model/provider
-    # into every OTHER live session's next agent rebuild — switching the model
-    # in one session silently changed it in the others (the cross-session
-    # contamination bug). agent.switch_model() above already mutated the right
-    # agent in place; the override dict makes that choice survive a rebuild
-    # without touching shared process state.
-    if pin_session_override and isinstance(session, dict):
-        session["model_override"] = {
-            "model": result.new_model,
-            "provider": result.target_provider,
-            "base_url": result.base_url,
-            "api_key": result.api_key,
-            "api_mode": result.api_mode,
-        }
+        _emit("session.info", sid, _session_info(switched_agent, session))
     if persist_global:
         _persist_model_switch(result)
     return {
@@ -3080,7 +3202,8 @@ def _current_profile_name() -> str:
 # checkout), surfacing a one-click "update to align" prompt instead of failing
 # cryptically downstream. Bump whenever the desktop's backend contract changes.
 # v2: adds the file.attach RPC (remote-gateway non-image file upload).
-DESKTOP_BACKEND_CONTRACT = 2
+# v3: adds authoritative structured session controls + managed write truth.
+DESKTOP_BACKEND_CONTRACT = 3
 
 
 def _session_info(agent, session: dict | None = None) -> dict:
@@ -4330,6 +4453,20 @@ def _make_agent(
             "target_model": model or None,
         })
     _pr = _load_provider_routing()
+    effective_service_tier = (
+        None
+        if service_tier_override == "normal"
+        else (
+            service_tier_override
+            if service_tier_override is not None
+            else _load_service_tier()
+        )
+    )
+    request_overrides = None
+    if effective_service_tier == "priority":
+        from hermes_cli.models import resolve_fast_mode_overrides
+
+        request_overrides = resolve_fast_mode_overrides(model) or {}
     return AIAgent(
         model=model,
         max_iterations=_cfg_max_turns(cfg, 90),
@@ -4351,11 +4488,8 @@ def _make_agent(
             if reasoning_config_override is not None
             else _load_reasoning_config()
         ),
-        service_tier=(
-            service_tier_override
-            if service_tier_override is not None
-            else _load_service_tier()
-        ),
+        service_tier=effective_service_tier,
+        request_overrides=request_overrides,
         enabled_toolsets=_load_enabled_toolsets(),
         # OpenRouter provider-routing prefs (config.yaml `provider_routing`).
         # Mirrors the messaging gateway + CLI so the desktop/TUI honors the same
@@ -4938,16 +5072,43 @@ def _(rid, params: dict) -> dict:
         else None
     )
     create_reasoning_override = None
-    if effort := str(params.get("reasoning_effort") or "").strip():
-        try:
-            from hermes_constants import parse_reasoning_effort
+    try:
+        from hermes_cli.model_controls import (
+            default_fast_enabled,
+            default_reasoning_config,
+            get_model_control_policy,
+            validate_fast_choice,
+            validate_reasoning_choice,
+        )
 
-            create_reasoning_override = parse_reasoning_effort(effort)
-        except Exception:
-            create_reasoning_override = None
-    # Only pin "fast" when explicitly requested; leaving it None lets the build
-    # fall back to the profile default service tier rather than forcing normal.
-    create_service_tier_override = "priority" if params.get("fast") else None
+        cfg = _load_cfg()
+        cfg_model = cfg.get("model") if isinstance(cfg.get("model"), dict) else {}
+        policy = get_model_control_policy(
+            cfg,
+            str(params.get("provider") or cfg_model.get("provider") or ""),
+            create_model or str(cfg_model.get("default") or _resolve_model()),
+        )
+        effort = str(params.get("reasoning_effort") or "").strip()
+        create_reasoning_override = (
+            validate_reasoning_choice(policy, effort)
+            if effort
+            else default_reasoning_config(policy)
+        )
+        requested_fast = (
+            bool(params.get("fast"))
+            if "fast" in params
+            else bool(default_fast_enabled(policy))
+        )
+        validate_fast_choice(policy, requested_fast)
+    except Exception as exc:
+        return _err(rid, 4002, str(exc))
+    # Preserve explicit normal separately from "inherit the profile" so a
+    # no-Fast model cannot pick up another model's global priority default.
+    create_service_tier_override = (
+        "priority"
+        if requested_fast
+        else ("normal" if policy is not None or "fast" in params else None)
+    )
 
     ready = threading.Event()
     now = time.time()
@@ -9785,7 +9946,27 @@ def _(rid, params: dict) -> dict:
 @method("config.set")
 def _(rid, params: dict) -> dict:
     key, value = params.get("key", ""), params.get("value", "")
-    session = _sessions.get(params.get("session_id", ""))
+    requested_session_id = str(params.get("session_id") or "")
+    session = _sessions.get(requested_session_id)
+    if key in {"model", "reasoning", "fast"} and requested_session_id and session is None:
+        return _err(rid, 4006, "unknown or stale session_id")
+
+    try:
+        from hermes_cli.config import is_managed
+
+        managed_install = bool(is_managed())
+    except Exception:
+        managed_install = False
+    if managed_install:
+        raw_value = str(value or "").strip().lower()
+        session_local = session is not None and (
+            key in {"model", "fast"}
+            or (key == "reasoning" and raw_value not in {"show", "on", "hide", "off", "full", "all", "clamp", "collapse", "short"})
+            or (key == "yolo" and str(params.get("scope") or "session").lower() != "global")
+        )
+        read_only_status = key == "fast" and raw_value == "status"
+        if not session_local and not read_only_status:
+            return _err(rid, 4006, "managed install — configuration is read-only")
 
     if key == "model":
         try:
@@ -9810,6 +9991,17 @@ def _(rid, params: dict) -> dict:
 
                 parsed_flags = parse_model_flags(value)
                 _model_input, explicit_provider, _persist_global, _force_refresh, _is_session = parsed_flags
+                if session is not None and not _persist_global and not _is_session:
+                    # config.set with a live session is a session operation by
+                    # contract. Do not let model.persist_switch_by_default turn
+                    # a Desktop/TUI selection into a managed config write.
+                    parsed_flags = (
+                        _model_input,
+                        explicit_provider,
+                        False,
+                        _force_refresh,
+                        True,
+                    )
                 if session.get("agent") is None and not explicit_provider.strip():
                     session_id = params.get("session_id", "")
                     _start_agent_build(session_id, session)
@@ -9852,8 +10044,16 @@ def _(rid, params: dict) -> dict:
     if key == "fast":
         raw = str(value or "").strip().lower()
         agent = session.get("agent") if session else None
+        if session is not None and session.get("running") and raw not in {"status"}:
+            return _err(
+                rid,
+                4009,
+                "session busy — /interrupt the current turn before changing fast mode",
+            )
         if agent is not None:
             current_fast = getattr(agent, "service_tier", None) == "priority"
+        elif session is not None:
+            current_fast = session.get("create_service_tier_override") == "priority"
         else:
             current_fast = _load_service_tier() == "priority"
 
@@ -9871,6 +10071,16 @@ def _(rid, params: dict) -> dict:
             nv = "normal"
         else:
             return _err(rid, 4002, f"unknown fast mode: {value}")
+
+        try:
+            from hermes_cli.model_controls import validate_fast_choice
+
+            validate_fast_choice(
+                _session_model_control_policy(session) if session is not None else None,
+                nv == "fast",
+            )
+        except Exception as exc:
+            return _err(rid, 4002, str(exc))
 
         overrides = None
         if nv == "fast":
@@ -9893,21 +10103,24 @@ def _(rid, params: dict) -> dict:
                     "fast mode is not available for this model",
                 )
 
-        _write_config_key("agent.service_tier", nv)
-        if agent is not None:
-            agent.service_tier = "priority" if nv == "fast" else None
-            current_overrides = dict(getattr(agent, "request_overrides", {}) or {})
-            current_overrides.pop("service_tier", None)
-            current_overrides.pop("speed", None)
-            if nv == "fast":
-                current_overrides.update(overrides)
-            agent.request_overrides = current_overrides
-            _persist_live_session_runtime(session)
-            _emit(
-                "session.info",
-                params.get("session_id", ""),
-                _session_info(agent, session),
-            )
+        if session is None:
+            _write_config_key("agent.service_tier", nv)
+        else:
+            with session.setdefault("agent_build_lock", threading.Lock()):
+                session["create_service_tier_override"] = (
+                    "priority" if nv == "fast" else "normal"
+                )
+                if agent is not None:
+                    _apply_session_service_tier(
+                        agent, session["create_service_tier_override"]
+                    )
+            if agent is not None:
+                _persist_live_session_runtime(session)
+                _emit(
+                    "session.info",
+                    params.get("session_id", ""),
+                    _session_info(agent, session),
+                )
         return _ok(rid, {"key": key, "value": nv})
 
     if key == "busy":
@@ -10023,7 +10236,7 @@ def _(rid, params: dict) -> dict:
 
     if key == "reasoning":
         try:
-            from hermes_constants import parse_reasoning_effort
+            from hermes_cli.model_controls import validate_reasoning_choice
 
             arg = str(value or "").strip().lower()
             if arg in {"show", "on"}:
@@ -10102,18 +10315,27 @@ def _(rid, params: dict) -> dict:
                 _save_cfg(cfg)
                 return _ok(rid, {"key": key, "value": "clamp"})
 
-            parsed = parse_reasoning_effort(arg)
-            if parsed is None:
-                return _err(rid, 4002, f"unknown reasoning value: {value}")
+            if session is not None and session.get("running"):
+                return _err(
+                    rid,
+                    4009,
+                    "session busy — /interrupt the current turn before changing reasoning",
+                )
+            parsed = validate_reasoning_choice(
+                _session_model_control_policy(session) if session is not None else None,
+                arg,
+            )
             if session is not None:
                 # Session-scoped, like the messaging gateway's `/reasoning
                 # <level>` (global persistence is `--global` / Settings →
                 # Model territory). Writing config.yaml here let every
                 # desktop model-menu selection rewrite the user's global
                 # agent.reasoning_effort to the preset default.
-                session["create_reasoning_override"] = parsed
+                with session.setdefault("agent_build_lock", threading.Lock()):
+                    session["create_reasoning_override"] = parsed
+                    if session.get("agent") is not None:
+                        session["agent"].reasoning_config = parsed
                 if session.get("agent") is not None:
-                    session["agent"].reasoning_config = parsed
                     _persist_live_session_runtime(session)
                     _emit(
                         "session.info",
@@ -10823,16 +11045,19 @@ def _(rid, params: dict) -> dict:
         )
         return _ok(rid, {"value": effort, "display": display})
     if key == "fast":
+        session = _sessions.get(params.get("session_id", ""))
+        if session is not None:
+            agent = session.get("agent")
+            if agent is not None:
+                fast_enabled = getattr(agent, "service_tier", None) == "priority"
+            else:
+                fast_enabled = session.get("create_service_tier_override") == "priority"
+        else:
+            fast_enabled = _load_service_tier() == "priority"
         return _ok(
             rid,
             {
-                "value": (
-                    "fast"
-                    if (session := _sessions.get(params.get("session_id", "")))
-                    and getattr(session.get("agent"), "service_tier", None)
-                    == "priority"
-                    else ("fast" if _load_service_tier() == "priority" else "normal")
-                ),
+                "value": "fast" if fast_enabled else "normal",
             },
         )
     if key == "busy":

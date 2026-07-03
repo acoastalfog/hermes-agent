@@ -201,3 +201,35 @@ async def test_picker_tap_session_flag_does_not_persist(tmp_path, monkeypatch):
     written = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
     assert written["model"]["default"] == "old-model"
     assert written["model"]["provider"] == "openai-codex"
+
+
+@pytest.mark.asyncio
+async def test_managed_picker_defaults_to_session_only(tmp_path, monkeypatch):
+    adapter = _FakePickerAdapter()
+    cfg_path = _setup_isolated_home(
+        tmp_path,
+        monkeypatch,
+        {"default": "old-model", "provider": "openai-codex"},
+    )
+    before = cfg_path.read_bytes()
+    monkeypatch.setattr("hermes_cli.config.is_managed", lambda: True)
+    runner = _make_runner(adapter)
+
+    confirmation = await _drive_picker(runner, _make_event("/model"))
+
+    assert confirmation is not None
+    assert runner._session_model_overrides
+    assert cfg_path.read_bytes() == before
+
+
+@pytest.mark.asyncio
+async def test_managed_explicit_global_model_switch_is_rejected(monkeypatch):
+    monkeypatch.setattr("hermes_cli.config.is_managed", lambda: True)
+    runner = _make_runner(_FakePickerAdapter())
+
+    response = await runner._handle_model_command(
+        _make_event("/model gpt-5.5 --global")
+    )
+
+    assert "read-only" in response
+    assert runner._session_model_overrides == {}

@@ -212,6 +212,10 @@ export interface HermesConfig {
     personalities?: Record<string, unknown>
     service_tier?: string
   }
+  model?: {
+    default?: string
+    provider?: string
+  }
   display?: {
     personality?: string
     skin?: string
@@ -284,9 +288,28 @@ export interface ModelOptionProvider {
 export interface ModelCapabilities {
   fast: boolean
   reasoning: boolean
+  controls?: ModelSessionControls
+  controls_error?: 'invalid'
+}
+
+export type ReasoningControl =
+  | { mode: 'none' }
+  | { allowed: string[]; default: string; mode: 'selectable' }
+  | { label: string; mode: 'fixed'; value: string }
+
+export type FastControlPolicy =
+  | { mode: 'none' }
+  | { default: boolean; mode: 'selectable' }
+  | { label: string; mode: 'fixed'; value: boolean }
+
+export interface ModelSessionControls {
+  fast: FastControlPolicy
+  reasoning: ReasoningControl
 }
 
 export interface ModelOptionsResponse {
+  config_writable?: boolean
+  managed?: boolean
   model?: string
   provider?: string
   providers?: ModelOptionProvider[]
