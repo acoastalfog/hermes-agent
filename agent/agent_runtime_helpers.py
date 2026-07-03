@@ -600,6 +600,29 @@ def strip_think_blocks(agent, content: str) -> str:
     """
     if not content:
         return ""
+    # Some NIM routes begin generation inside an implicit reasoning block and
+    # emit only its closing delimiter.  On routes that explicitly opt into
+    # that behavior, everything before the first close is reasoning, not
+    # visible answer text.  The ordinary orphan-tag cleanup below intentionally
+    # preserves surrounding prose for all other routes.
+    uses_implicit_prefix = getattr(agent, "_uses_implicit_reasoning_prefix", None)
+    if callable(uses_implicit_prefix) and uses_implicit_prefix():
+        lowered = content.lower()
+        implicit_closes = (
+            "</think>",
+            "</thinking>",
+            "</reasoning>",
+            "</thought>",
+            "</reasoning_scratchpad>",
+        )
+        matches = [
+            (lowered.find(tag), len(tag))
+            for tag in implicit_closes
+            if lowered.find(tag) >= 0
+        ]
+        if matches:
+            close_index, close_length = min(matches, key=lambda item: item[0])
+            content = content[close_index + close_length:]
     # 1. Closed tag pairs — case-insensitive for all variants so
     #    mixed-case tags (<THINK>, <Thinking>) don't slip through to
     #    the unterminated-tag pass and take trailing content with them.

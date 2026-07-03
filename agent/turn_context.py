@@ -285,7 +285,13 @@ def build_turn_context(
     # Reset the think scrubber for the same reason.
     think_scrubber = getattr(agent, "_stream_think_scrubber", None)
     if think_scrubber is not None:
-        think_scrubber.reset()
+        implicit_open = False
+        uses_implicit_prefix = getattr(
+            agent, "_uses_implicit_reasoning_prefix", None
+        )
+        if callable(uses_implicit_prefix):
+            implicit_open = bool(uses_implicit_prefix())
+        think_scrubber.reset(implicit_open=implicit_open)
 
     # Preserve the original user message (no nudge injection).
     original_user_message = persist_user_message if persist_user_message is not None else user_message

@@ -4540,6 +4540,9 @@ class AIAgent:
                         except Exception:
                             pass
                     self._record_streamed_assistant_text(think_tail)
+            think_scrubber.reset(
+                implicit_open=self._uses_implicit_reasoning_prefix()
+            )
         # Flush any benign partial-tag tail held by the context scrubber so it
         # reaches the UI before we clear state for the next model call.  If
         # the scrubber is mid-span, flush() drops the orphaned content.
@@ -4555,6 +4558,24 @@ class AIAgent:
                         pass
                 self._record_streamed_assistant_text(tail)
         self._current_streamed_assistant_text = ""
+
+    def _uses_implicit_reasoning_prefix(self) -> bool:
+        """Whether the active route begins output inside an implicit think block.
+
+        NVIDIA's current Nemotron 3 Ultra inference routes omit the opening
+        ``<think>`` token but emit ``</think>`` before final content.  Other
+        models and explicit thinking-off sessions retain the normal parser.
+        """
+        model = str(getattr(self, "model", "") or "").strip().lower()
+        if "nemotron-3-ultra" not in model:
+            return False
+        reasoning = getattr(self, "reasoning_config", None)
+        if isinstance(reasoning, dict):
+            if reasoning.get("enabled") is False:
+                return False
+            if str(reasoning.get("effort") or "").strip().lower() == "none":
+                return False
+        return True
 
     def _record_streamed_assistant_text(self, text: str) -> None:
         """Accumulate visible assistant text emitted through stream callbacks."""

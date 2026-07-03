@@ -156,6 +156,28 @@ class TestTheMiniMaxScenario:
         assert out == ""
 
 
+class TestImplicitOpenReasoning:
+    """NIM can omit the opening tag while retaining the closing boundary."""
+
+    def test_prefix_is_held_until_close(self) -> None:
+        s = StreamingThinkScrubber(implicit_open=True)
+        out = _drive(s, ["private reasoning", "</think>", "Visible answer"])
+        assert out == "Visible answer"
+
+    def test_prefix_and_answer_in_one_delta(self) -> None:
+        s = StreamingThinkScrubber(implicit_open=True)
+        assert _drive(s, ["private reasoning</think>Visible answer"]) == "Visible answer"
+
+    def test_truncated_prefix_fails_closed(self) -> None:
+        s = StreamingThinkScrubber(implicit_open=True)
+        assert _drive(s, ["private reasoning without a close"]) == ""
+
+    def test_reset_can_disable_implicit_mode(self) -> None:
+        s = StreamingThinkScrubber(implicit_open=True)
+        s.reset(implicit_open=False)
+        assert _drive(s, ["ordinary answer"]) == "ordinary answer"
+
+
 class TestResetAndReentry:
     def test_reset_clears_in_block_state(self) -> None:
         s = StreamingThinkScrubber()

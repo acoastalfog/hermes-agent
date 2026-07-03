@@ -92,16 +92,20 @@ class StreamingThinkScrubber:
     # Pre-compute the longest tag (for partial-tag hold-back bound).
     _MAX_TAG_LEN: int = max(len(tag) for tag in _OPEN_TAGS + _CLOSE_TAGS)
 
-    def __init__(self) -> None:
+    def __init__(self, *, implicit_open: bool = False) -> None:
         self._in_block: bool = False
         self._buf: str = ""
         self._last_emitted_ended_newline: bool = True
+        self._implicit_pending: bool = bool(implicit_open)
+        self._implicit_buf: str = ""
 
-    def reset(self) -> None:
+    def reset(self, *, implicit_open: bool = False) -> None:
         """Reset all state.  Call at the top of every new turn."""
         self._in_block = False
         self._buf = ""
         self._last_emitted_ended_newline = True
+        self._implicit_pending = bool(implicit_open)
+        self._implicit_buf = ""
 
     def feed(self, text: str) -> str:
         """Feed one delta; return the scrubbed visible portion.
@@ -112,6 +116,27 @@ class StreamingThinkScrubber:
         """
         if not text:
             return ""
+
+        # Nemotron 3 Ultra's current NVIDIA inference endpoint starts the
+        # generated stream *inside* a reasoning block: the opening <think>
+        # token is implicit, while only </think> appears on the wire.  In this
+        # opt-in mode, hold the prefix until that boundary arrives and expose
+        # only the post-boundary answer.  Holding is necessary because already
+        # streamed text cannot be retracted from Telegram/CLI consumers.
+        if self._implicit_pending:
+            self._implicit_buf += text
+            close_idx, close_len = self._find_first_tag(
+                self._implicit_buf,
+                self._CLOSE_TAGS,
+            )
+            if close_idx == -1:
+                return ""
+            text = self._implicit_buf[close_idx + close_len:]
+            self._implicit_buf = ""
+            self._implicit_pending = False
+            if not text:
+                return ""
+
         buf = self._buf + text
         self._buf = ""
         out: list[str] = []
@@ -209,6 +234,12 @@ class StreamingThinkScrubber:
         truncated answer.  Otherwise the held-back partial-tag tail is
         emitted verbatim (it turned out not to be a real tag prefix).
         """
+        if self._implicit_pending:
+            # Fail closed: a truncated implicit reasoning prefix is not a
+            # user-visible answer and must never leak at end of stream.
+            self._implicit_buf = ""
+            self._implicit_pending = False
+            return ""
         if self._in_block:
             self._buf = ""
             self._in_block = False

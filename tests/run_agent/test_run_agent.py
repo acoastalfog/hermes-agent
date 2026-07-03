@@ -374,6 +374,18 @@ class TestStripThinkBlocks:
         assert "</thinking>" not in result
         assert "answer" in result
 
+    def test_implicit_reasoning_prefix_removed_for_nemotron_ultra(self, agent):
+        agent.model = "nemotron-3-ultra"
+        agent.reasoning_config = {"enabled": True, "effort": "high"}
+        result = agent._strip_think_blocks("private reasoning</think>visible answer")
+        assert result == "visible answer"
+
+    def test_implicit_reasoning_prefix_not_assumed_when_thinking_off(self, agent):
+        agent.model = "nemotron-3-ultra"
+        agent.reasoning_config = {"enabled": False}
+        result = agent._strip_think_blocks("ordinary prose</think>visible answer")
+        assert result == "ordinary prosevisible answer"
+
     def test_orphaned_opening_think_tag(self, agent):
         result = agent._strip_think_blocks("<think>orphaned reasoning without close")
         assert "<think>" not in result

@@ -524,6 +524,39 @@ class TestChatCompletionsBuildKwargs:
         )
         assert kw["service_tier"] == "priority"
 
+    @pytest.mark.parametrize("enabled", [True, False])
+    def test_declared_chat_template_thinking_follows_session_toggle(
+        self, transport, enabled
+    ):
+        original = {
+            "chat_template_kwargs": {
+                "enable_thinking": True,
+                "force_nonempty_content": True,
+            }
+        }
+        kw = transport.build_kwargs(
+            model="nemotron-3-ultra",
+            messages=[{"role": "user", "content": "Hello"}],
+            reasoning_config={"enabled": enabled, "effort": "high"},
+            request_overrides={"extra_body": original},
+        )
+
+        assert kw["extra_body"]["chat_template_kwargs"] == {
+            "enable_thinking": enabled,
+            "force_nonempty_content": True,
+        }
+        assert original["chat_template_kwargs"]["enable_thinking"] is True
+
+    def test_session_reasoning_does_not_invent_nim_toggle(self, transport):
+        kw = transport.build_kwargs(
+            model="other-model",
+            messages=[{"role": "user", "content": "Hello"}],
+            reasoning_config={"enabled": False},
+            request_overrides={"extra_body": {"caller_only": True}},
+        )
+
+        assert kw["extra_body"] == {"caller_only": True}
+
     def test_fixed_temperature(self, transport):
         """Fixed temperature is now set via ProviderProfile.fixed_temperature."""
         from providers.base import ProviderProfile

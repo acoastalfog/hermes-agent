@@ -90,6 +90,37 @@ def _snake_case_gemini_thinking_config(config: dict | None) -> dict | None:
     return translated or None
 
 
+def _apply_declared_chat_template_thinking_toggle(
+    extra_body: Any,
+    reasoning_config: dict | None,
+) -> Any:
+    """Map Hermes' on/off reasoning control onto a declared NIM toggle.
+
+    Custom OpenAI-compatible providers can declare their native default under
+    ``extra_body.chat_template_kwargs.enable_thinking``.  Treat that existing
+    field as the opt-in signal: when the active session explicitly enables or
+    disables reasoning, update only that boolean and preserve sibling fields
+    such as ``force_nonempty_content``.  Providers that do not declare the
+    field are untouched.
+    """
+    if not isinstance(extra_body, dict) or not isinstance(reasoning_config, dict):
+        return extra_body
+
+    template_kwargs = extra_body.get("chat_template_kwargs")
+    if not isinstance(template_kwargs, dict) or "enable_thinking" not in template_kwargs:
+        return extra_body
+
+    enabled = reasoning_config.get("enabled")
+    if not isinstance(enabled, bool):
+        enabled = str(reasoning_config.get("effort") or "").strip().lower() != "none"
+
+    updated_body = dict(extra_body)
+    updated_template_kwargs = dict(template_kwargs)
+    updated_template_kwargs["enable_thinking"] = enabled
+    updated_body["chat_template_kwargs"] = updated_template_kwargs
+    return updated_body
+
+
 def _is_gemini_openai_compat_base_url(base_url: Any) -> bool:
     normalized = str(base_url or "").strip().rstrip("/").lower()
     if not normalized:
@@ -451,6 +482,13 @@ class ChatCompletionsTransport(ProviderTransport):
         if overrides:
             api_kwargs.update(overrides)
 
+        effective_extra_body = _apply_declared_chat_template_thinking_toggle(
+            api_kwargs.get("extra_body"),
+            reasoning_config,
+        )
+        if effective_extra_body:
+            api_kwargs["extra_body"] = effective_extra_body
+
         return api_kwargs
 
     def _build_kwargs_from_profile(self, profile, model, sanitized, tools, params):
@@ -568,6 +606,11 @@ class ChatCompletionsTransport(ProviderTransport):
                     extra_body.update(v)
                 else:
                     api_kwargs[k] = v
+
+        extra_body = _apply_declared_chat_template_thinking_toggle(
+            extra_body,
+            reasoning_config,
+        )
 
         if extra_body:
             # Native Gemini (generativelanguage.googleapis.com, non-/openai)
