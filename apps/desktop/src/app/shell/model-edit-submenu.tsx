@@ -12,9 +12,10 @@ import {
 } from '@/components/ui/dropdown-menu'
 import { Switch } from '@/components/ui/switch'
 import { useI18n } from '@/i18n'
-import { setModelPreset } from '@/store/model-presets'
+import { fixedFastLabel, fixedReasoningLabel, reasoningChoices, sessionControls } from '@/lib/model-control-policy'
 import { notifyError } from '@/store/notifications'
 import { $activeSessionId, setCurrentFastMode, setCurrentReasoningEffort } from '@/store/session'
+import type { ModelCapabilities } from '@/types/hermes'
 
 // Hermes' real reasoning levels (see VALID_REASONING_EFFORTS); `none` is owned
 // by the Thinking toggle, not the radio.
@@ -72,32 +73,31 @@ export function resolveFastControl(
 }
 
 interface ModelEditSubmenuProps {
-  /** This row's effective reasoning effort (live for the active model, else its
-   *  preset) — the submenu shows and edits from this, never the raw session. */
+  /** Authoritative structured policy when supplied by the backend. */
+  capabilities?: ModelCapabilities
+  /** This row's effective reasoning effort. */
   effort: string
   /** How fast mode is offered for this model (param toggle vs. variant swap). */
   fastControl: FastControl
   /** Whether this row's model is the active one. */
   isActive: boolean
-  /** This row's model id — edits persist as its global preset. */
+  /** This row's model id. */
   model: string
   /** Switch to a specific model id (used to swap base ⇄ -fast variant). */
   onSelectModel: (model: string) => Promise<boolean> | void
-  /** This row's provider slug — edits persist as its global preset. */
+  /** This row's provider slug. */
   provider: string
-  /** Whether this model supports reasoning effort. */
-  reasoning: boolean
   requestGateway: <T>(method: string, params?: Record<string, unknown>) => Promise<T>
 }
 
 export function ModelEditSubmenu({
+  capabilities,
   effort,
   fastControl,
   isActive,
-  model,
+  model: _model,
   onSelectModel,
-  provider,
-  reasoning,
+  provider: _provider,
   requestGateway
 }: ModelEditSubmenuProps) {
   const { t } = useI18n()
@@ -106,23 +106,23 @@ export function ModelEditSubmenu({
 
   const effortValue = normalizeEffort(effort)
   const thinkingOn = isThinkingEnabled(effort)
+  const controls = sessionControls(capabilities)
+  const choices = reasoningChoices(capabilities)
+  const fixedLabel = fixedReasoningLabel(capabilities)
+  const fixedFast = fixedFastLabel(capabilities)
+  const legacyReasoning = !controls && capabilities?.reasoning !== false
 
-  // Editing always records the model's global preset; the active model also gets
-  // it pushed onto the live session. Non-active edits stay preset-only — they do
-  // not switch you to that model.
+  // Edits belong only to the active session or the current unsent draft. They
+  // are never written to a cross-session preset store.
   const patchReasoning = async (next: string) => {
-    setModelPreset(provider, model, { effort: next })
-
     if (!isActive) {
       return
     }
 
     setCurrentReasoningEffort(next)
 
-    // Preset-only without a session: `isActive` holds for the global/default
-    // row pre-session, and the gateway's `config.set` falls back to global
-    // config when none matches — so don't reach it (preset + optimistic store
-    // are the whole effect). Same guard in applyModelPreset / toggleFast.
+    // Without a session this is a draft-only choice. Do not call the gateway:
+    // config.set with no live session is a global config operation.
     if (!activeSessionId) {
       return
     }
@@ -131,19 +131,13 @@ export function ModelEditSubmenu({
       await requestGateway('config.set', { key: 'reasoning', session_id: activeSessionId, value: next })
     } catch (err) {
       setCurrentReasoningEffort(effort)
-      setModelPreset(provider, model, { effort })
       notifyError(err, copy.updateFailed)
     }
   }
 
   const toggleFast = (enabled: boolean) => {
     if (fastControl.kind === 'variant') {
-      // Fast is a separate model id. Record the choice on the base model's
-      // preset (selectFamily picks the `-fast` sibling later when set), and
-      // only swap models now if this is the active row — inactive edits must
-      // stay preset-only, same as the param path below.
-      setModelPreset(provider, fastControl.baseId, { fast: enabled })
-
+      // Fast is a separate model id; only the active row may switch it.
       if (isActive) {
         void onSelectModel(enabled ? fastControl.fastId : fastControl.baseId)
       }
@@ -152,8 +146,6 @@ export function ModelEditSubmenu({
     }
 
     if (fastControl.kind === 'param') {
-      setModelPreset(provider, model, { fast: enabled })
-
       if (!isActive) {
         return
       }
@@ -166,10 +158,13 @@ export function ModelEditSubmenu({
       }
       void (async () => {
         try {
-          await requestGateway('config.set', { key: 'fast', session_id: activeSessionId, value: enabled ? 'fast' : 'normal' })
+          await requestGateway('config.set', {
+            key: 'fast',
+            session_id: activeSessionId,
+            value: enabled ? 'fast' : 'normal'
+          })
         } catch (err) {
           setCurrentFastMode(!enabled)
-          setModelPreset(provider, model, { fast: !enabled })
           notifyError(err, copy.fastFailed)
         }
       })()
@@ -181,12 +176,12 @@ export function ModelEditSubmenu({
 
   return (
     <DropdownMenuSubContent className="w-52 p-0" sideOffset={4}>
-      {!hasFast && !reasoning ? (
+      {!hasFast && choices.length === 0 && !fixedLabel && !fixedFast ? (
         <div className="px-2.5 py-3 text-xs text-(--ui-text-tertiary)">{copy.noOptions}</div>
       ) : (
         <>
           <DropdownMenuLabel className={dropdownMenuSectionLabel}>{copy.options}</DropdownMenuLabel>
-          {reasoning ? (
+          {legacyReasoning ? (
             <DropdownMenuItem className={dropdownMenuRow} onSelect={event => event.preventDefault()}>
               {copy.thinking}
               <Switch
@@ -197,18 +192,20 @@ export function ModelEditSubmenu({
               />
             </DropdownMenuItem>
           ) : null}
+          {fixedLabel ? <div className="px-2.5 py-2 text-xs text-(--ui-text-secondary)">{fixedLabel}</div> : null}
+          {fixedFast ? <div className="px-2.5 py-2 text-xs text-(--ui-text-secondary)">{fixedFast}</div> : null}
           {hasFast ? (
             <DropdownMenuItem className={dropdownMenuRow} onSelect={event => event.preventDefault()}>
               {copy.fast}
               <Switch checked={fastOn} className="ml-auto" onCheckedChange={toggleFast} size="xs" />
             </DropdownMenuItem>
           ) : null}
-          {reasoning ? (
+          {choices.length > 0 ? (
             <>
               <DropdownMenuSeparator className="mx-0" />
               <DropdownMenuLabel className={dropdownMenuSectionLabel}>{copy.effort}</DropdownMenuLabel>
               <DropdownMenuRadioGroup onValueChange={value => void patchReasoning(value)} value={effortValue}>
-                {EFFORT_OPTIONS.map(option => (
+                {EFFORT_OPTIONS.filter(option => choices.includes(option.value)).map(option => (
                   <DropdownMenuRadioItem
                     className={dropdownMenuRow}
                     key={option.value}

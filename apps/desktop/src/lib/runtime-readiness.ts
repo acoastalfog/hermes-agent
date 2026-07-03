@@ -16,6 +16,7 @@ export interface RuntimeReadinessSignals {
 
 export interface RuntimeReadinessOptions {
   defaultReason?: string
+  requestedProvider?: string
   unknownReady?: boolean
 }
 
@@ -26,61 +27,9 @@ export interface RuntimeReadinessResult {
   source: 'fallback' | 'runtime_check' | 'setup_status'
 }
 
-export interface DraftSubmissionReadinessInput {
-  gatewayOpen: boolean
-  inferenceStatus: RuntimeReadinessResult | null
-  model: string
-  modelReadbackError: string | null
-}
-
-export interface DraftSubmissionReadiness {
-  ready: boolean
-  reason: string | null
-}
-
 export type RuntimeReadinessRequester = <T = unknown>(method: string, params?: Record<string, unknown>) => Promise<T>
 
 const DEFAULT_NOT_READY_REASON = 'Add a provider credential before sending your first message.'
-
-export function resolveDraftSubmissionReadiness({
-  gatewayOpen,
-  inferenceStatus,
-  model,
-  modelReadbackError
-}: DraftSubmissionReadinessInput): DraftSubmissionReadiness {
-  if (!gatewayOpen) {
-    return {
-      ready: false,
-      reason: 'Hermes gateway is not connected.'
-    }
-  }
-
-  if (modelReadbackError) {
-    return { ready: false, reason: modelReadbackError }
-  }
-
-  if (!model.trim()) {
-    return {
-      ready: false,
-      reason: inferenceStatus?.ready
-        ? 'Configured model was not observed.'
-        : (inferenceStatus?.reason ?? 'Checking model readiness.')
-    }
-  }
-
-  if (!inferenceStatus) {
-    return { ready: false, reason: 'Checking inference readiness.' }
-  }
-
-  if (!inferenceStatus.ready) {
-    return {
-      ready: false,
-      reason: inferenceStatus.reason ?? DEFAULT_NOT_READY_REASON
-    }
-  }
-
-  return { ready: true, reason: null }
-}
 
 function toErrorMessage(error: unknown): null | string {
   if (error instanceof Error) {
@@ -106,21 +55,25 @@ function normalizeMessage(value: null | string | undefined): null | string {
 
 async function requestWithFallback<T>(
   requestGateway: RuntimeReadinessRequester,
-  method: string
+  method: string,
+  params?: Record<string, unknown>
 ): Promise<{ error: null | string; value: null | T }> {
   try {
-    return { error: null, value: await requestGateway<T>(method) }
+    return { error: null, value: await requestGateway<T>(method, params) }
   } catch (error) {
     return { error: toErrorMessage(error), value: null }
   }
 }
 
 export async function fetchRuntimeReadinessSignals(
-  requestGateway: RuntimeReadinessRequester
+  requestGateway: RuntimeReadinessRequester,
+  requestedProvider?: string
 ): Promise<RuntimeReadinessSignals> {
+  const runtimeParams = requestedProvider?.trim() ? { provider: requestedProvider.trim() } : undefined
+
   const [setup, runtime] = await Promise.all([
     requestWithFallback<SetupStatusSnapshot>(requestGateway, 'setup.status'),
-    requestWithFallback<RuntimeCheckSnapshot>(requestGateway, 'setup.runtime_check')
+    requestWithFallback<RuntimeCheckSnapshot>(requestGateway, 'setup.runtime_check', runtimeParams)
   ])
 
   return {
@@ -193,7 +146,7 @@ export async function evaluateRuntimeReadiness(
   requestGateway: RuntimeReadinessRequester,
   options: RuntimeReadinessOptions = {}
 ): Promise<RuntimeReadinessResult> {
-  const signals = await fetchRuntimeReadinessSignals(requestGateway)
+  const signals = await fetchRuntimeReadinessSignals(requestGateway, options.requestedProvider)
 
   return interpretRuntimeReadiness(signals, options)
 }

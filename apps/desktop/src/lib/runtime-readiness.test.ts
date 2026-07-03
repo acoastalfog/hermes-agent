@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { interpretRuntimeReadiness, resolveDraftSubmissionReadiness } from './runtime-readiness'
+import { evaluateRuntimeReadiness, fetchRuntimeReadinessSignals, interpretRuntimeReadiness } from './runtime-readiness'
 
 describe('interpretRuntimeReadiness', () => {
   it('prefers runtime_check when both signals exist', () => {
@@ -64,42 +64,48 @@ describe('interpretRuntimeReadiness', () => {
   })
 })
 
-describe('resolveDraftSubmissionReadiness', () => {
-  it('fails closed when the gateway transport is open but runtime inference is not ready', () => {
-    const result = resolveDraftSubmissionReadiness({
-      gatewayOpen: true,
-      inferenceStatus: {
-        checksDisagree: false,
-        ready: false,
-        reason: 'No provider can serve the selected model.',
-        source: 'runtime_check'
-      },
-      model: 'gpt-5.5',
-      modelReadbackError: null
-    })
+describe('fetchRuntimeReadinessSignals', () => {
+  it('scopes setup.runtime_check to the requested provider', async () => {
+    const calls: Array<{ method: string; params?: Record<string, unknown> }> = []
 
-    expect(result).toEqual({
-      ready: false,
-      reason: 'No provider can serve the selected model.'
-    })
+    const requestGateway = async <T = unknown>(method: string, params?: Record<string, unknown>) => {
+      calls.push({ method, params })
+
+      if (method === 'setup.status') {
+        return { provider_configured: true } as T
+      }
+
+      if (method === 'setup.runtime_check') {
+        return { ok: true } as T
+      }
+
+      throw new Error(`unexpected method: ${method}`)
+    }
+
+    await fetchRuntimeReadinessSignals(requestGateway, 'nous')
+
+    expect(calls).toEqual([{ method: 'setup.status' }, { method: 'setup.runtime_check', params: { provider: 'nous' } }])
   })
+})
 
-  it('requires an observed model even when runtime inference reports ready', () => {
-    const result = resolveDraftSubmissionReadiness({
-      gatewayOpen: true,
-      inferenceStatus: {
-        checksDisagree: false,
-        ready: true,
-        reason: null,
-        source: 'runtime_check'
-      },
-      model: '',
-      modelReadbackError: 'Configured model readback failed.'
-    })
+describe('evaluateRuntimeReadiness', () => {
+  it('forwards requestedProvider to setup.runtime_check', async () => {
+    const requestGateway = async <T = unknown>(method: string, params?: Record<string, unknown>) => {
+      if (method === 'setup.status') {
+        return { provider_configured: true } as T
+      }
 
-    expect(result).toEqual({
-      ready: false,
-      reason: 'Configured model readback failed.'
-    })
+      if (method === 'setup.runtime_check') {
+        expect(params).toEqual({ provider: 'nous' })
+
+        return { ok: true } as T
+      }
+
+      throw new Error(`unexpected method: ${method}`)
+    }
+
+    const result = await evaluateRuntimeReadiness(requestGateway, { requestedProvider: 'nous' })
+
+    expect(result.ready).toBe(true)
   })
 })

@@ -1,15 +1,9 @@
 import { QueryClient } from '@tanstack/react-query'
-import { act, cleanup, render, renderHook } from '@testing-library/react'
+import { cleanup, render, renderHook } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { getGlobalModelInfo } from '@/hermes'
-import {
-  $activeSessionId,
-  $currentModel,
-  $currentProvider,
-  setCurrentModel,
-  setCurrentProvider
-} from '@/store/session'
+import { $activeSessionId, $currentModel, $currentProvider, setCurrentModel, setCurrentProvider } from '@/store/session'
 
 import { useModelControls } from './use-model-controls'
 
@@ -92,25 +86,6 @@ describe('useModelControls', () => {
     expect($currentProvider.get()).toBe('openai-codex')
   })
 
-  it('surfaces a failed model readback instead of leaving an unexplained blank model', async () => {
-    vi.mocked(getGlobalModelInfo).mockRejectedValue(new Error('model endpoint unavailable'))
-
-    const { result } = renderHook(() =>
-      useModelControls({
-        activeSessionId: null,
-        queryClient: new QueryClient(),
-        requestGateway: vi.fn()
-      })
-    )
-
-    await act(async () => {
-      await result.current.refreshCurrentModel()
-    })
-
-    expect($currentModel.get()).toBe('')
-    expect(result.current.modelReadbackError).toContain('model endpoint unavailable')
-  })
-
   it('does not clobber the active session footer state with global model info', async () => {
     setCurrentModel('deepseek/deepseek-v4-pro')
     setCurrentProvider('deepseek')
@@ -139,11 +114,7 @@ describe('useModelControls', () => {
     let controls!: Controls
 
     render(
-      <Harness
-        activeSessionId="session-1"
-        onReady={value => (controls = value)}
-        requestGateway={requestGateway}
-      />
+      <Harness activeSessionId="session-1" onReady={value => (controls = value)} requestGateway={requestGateway} />
     )
 
     await expect(
@@ -165,13 +136,7 @@ describe('useModelControls', () => {
     const requestGateway = vi.fn()
     let controls!: Controls
 
-    render(
-      <Harness
-        activeSessionId={null}
-        onReady={value => (controls = value)}
-        requestGateway={requestGateway}
-      />
-    )
+    render(<Harness activeSessionId={null} onReady={value => (controls = value)} requestGateway={requestGateway} />)
 
     await expect(
       controls.selectModel({

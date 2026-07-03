@@ -138,6 +138,8 @@ RELEASE_v*.md
 # walkthroughs). Throwaway artifacts, never part of the app.
 apps/desktop/demo/
 
-# Hermes install-method stamp written by scripts/install.sh at install time
-# (runtime artifact, never tracked; keeps NOC checkout-cleanliness gate honest)
-.install_method
+# PR infographics are rendered locally and embedded in PR descriptions via the
+# image-provider (fal.media) URL — they are NEVER committed to the repo. The
+# PR body is the archive. See the hermes-agent-dev skill's
+# pr-infographic-workflow reference (storage rule + lapse #8 / #COMMIT-1).
+infographic/

@@ -1,9 +1,14 @@
 import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { DropdownMenu, DropdownMenuContent, DropdownMenuSub, DropdownMenuSubTrigger } from '@/components/ui/dropdown-menu'
-import { $modelPresets, getModelPreset } from '@/store/model-presets'
-import { $activeSessionId } from '@/store/session'
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuSub,
+  DropdownMenuSubTrigger
+} from '@/components/ui/dropdown-menu'
+import { $activeSessionId, $currentFastMode, $currentReasoningEffort } from '@/store/session'
+import type { ModelCapabilities } from '@/types/hermes'
 
 import { type FastControl, ModelEditSubmenu } from './model-edit-submenu'
 
@@ -15,8 +20,9 @@ beforeAll(() => {
 })
 
 beforeEach(() => {
-  $modelPresets.set({})
   $activeSessionId.set(null)
+  $currentFastMode.set(false)
+  $currentReasoningEffort.set('medium')
 })
 
 afterEach(() => {
@@ -25,20 +31,24 @@ afterEach(() => {
 })
 
 // Render the submenu inside an open menu/sub so its content (switches) mounts.
-function renderSubmenu(opts: { fastControl: FastControl; reasoning: boolean; requestGateway: () => Promise<unknown> }) {
+function renderSubmenu(opts: {
+  capabilities?: ModelCapabilities
+  fastControl: FastControl
+  requestGateway: () => Promise<unknown>
+}) {
   return render(
     <DropdownMenu open>
       <DropdownMenuContent>
         <DropdownMenuSub open>
           <DropdownMenuSubTrigger>edit</DropdownMenuSubTrigger>
           <ModelEditSubmenu
+            capabilities={opts.capabilities}
             effort="medium"
             fastControl={opts.fastControl}
             isActive
             model="m1"
             onSelectModel={vi.fn()}
             provider="p1"
-            reasoning={opts.reasoning}
             requestGateway={opts.requestGateway as never}
           />
         </DropdownMenuSub>
@@ -47,38 +57,69 @@ function renderSubmenu(opts: { fastControl: FastControl; reasoning: boolean; req
   )
 }
 
-// Regression: editing the active row before a live session exists must stay
-// preset-only — the gateway's config.set falls back to global config when no
-// session matches, so it must not be called. (Caught in the second review.)
+// Editing before a live session exists is draft-only; it never calls the
+// gateway or persists into a later draft.
 describe('ModelEditSubmenu no-session guard', () => {
-  it('param fast: records the preset but skips the gateway without a session', () => {
+  it('param fast: updates the draft but skips the gateway without a session', () => {
     const requestGateway = vi.fn().mockResolvedValue({})
-    renderSubmenu({ fastControl: { kind: 'param', on: false }, reasoning: false, requestGateway })
+    renderSubmenu({
+      capabilities: { fast: true, reasoning: false },
+      fastControl: { kind: 'param', on: false },
+      requestGateway
+    })
 
     fireEvent.click(screen.getByRole('switch'))
 
-    expect(getModelPreset('p1', 'm1').fast).toBe(true)
+    expect($currentFastMode.get()).toBe(true)
     expect(requestGateway).not.toHaveBeenCalled()
   })
 
-  it('reasoning: records the preset but skips the gateway without a session', () => {
+  it('reasoning: updates the draft but skips the gateway without a session', () => {
     const requestGateway = vi.fn().mockResolvedValue({})
-    renderSubmenu({ fastControl: { kind: 'none' }, reasoning: true, requestGateway })
+    renderSubmenu({
+      capabilities: { fast: false, reasoning: true },
+      fastControl: { kind: 'none' },
+      requestGateway
+    })
 
     // Thinking starts on (medium); toggling it off routes through patchReasoning.
     fireEvent.click(screen.getByRole('switch'))
 
-    expect(getModelPreset('p1', 'm1').effort).toBe('none')
+    expect($currentReasoningEffort.get()).toBe('none')
     expect(requestGateway).not.toHaveBeenCalled()
   })
 
   it('param fast: pushes to the gateway once a session is active', async () => {
     const requestGateway = vi.fn().mockResolvedValue({})
     $activeSessionId.set('sess1')
-    renderSubmenu({ fastControl: { kind: 'param', on: false }, reasoning: false, requestGateway })
+    renderSubmenu({
+      capabilities: { fast: true, reasoning: false },
+      fastControl: { kind: 'param', on: false },
+      requestGateway
+    })
 
     fireEvent.click(screen.getByRole('switch'))
 
     expect(requestGateway).toHaveBeenCalledWith('config.set', { key: 'fast', session_id: 'sess1', value: 'fast' })
+  })
+
+  it('structured GPT exposes only Low, Medium, High and no switches', () => {
+    renderSubmenu({
+      capabilities: {
+        fast: false,
+        reasoning: false,
+        controls: {
+          reasoning: { mode: 'selectable', allowed: ['low', 'medium', 'high'], default: 'high' },
+          fast: { mode: 'none' }
+        }
+      },
+      fastControl: { kind: 'none' },
+      requestGateway: vi.fn().mockResolvedValue({})
+    })
+
+    expect(screen.queryByRole('switch')).toBeNull()
+    expect(screen.getAllByRole('menuitemradio')).toHaveLength(3)
+    expect(screen.queryByText('Minimal')).toBeNull()
+    expect(screen.queryByText('Max')).toBeNull()
   })
 })
